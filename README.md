@@ -92,6 +92,9 @@ Set the logger's endpoint URL to:
 https://gps.mgbeets.com/ingest/gps
 ```
 
+Do not use the bare host URL: `/` serves the web app, while `/ingest/gps` is the
+authenticated GPS upload endpoint.
+
 Set the payload format to `owntracks` (JSON Lines) or `json`, and set the
 bearer token to the value of `GPS_INGEST_TOKEN` in the local `.env`. The token
 is mandatory. A request is acknowledged only after the whole valid batch has
