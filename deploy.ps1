@@ -227,6 +227,28 @@ done
         }
     }
 
+    $minimumLengths = @{
+        GPS_ADMIN_PASSWORD = 16
+        GPS_INGEST_TOKEN = 32
+        GPS_SESSION_SECRET = 32
+        INFLUX_ADMIN_TOKEN = 32
+        INFLUX_TOKEN = 32
+    }
+    foreach ($name in $legacyNames) {
+        $key = $legacyMap[$name]
+        if ($minimumLengths.ContainsKey($key) -and $envValues[$key].Length -lt $minimumLengths[$key]) {
+            $legacyFile = Join-Path $legacyDirectory $name
+            $legacyValue = [System.IO.File]::ReadAllText($legacyFile).Trim()
+            Set-EnvValue $envLines $key $legacyValue
+            $envValues[$key] = $legacyValue
+        }
+    }
+    foreach ($key in $minimumLengths.Keys) {
+        if ($envValues[$key].Length -lt $minimumLengths[$key]) {
+            throw "$key must contain at least $($minimumLengths[$key]) characters."
+        }
+    }
+
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($envPath, (($envLines -join "`n") + "`n"), $utf8NoBom)
     Protect-LocalEnvFile
