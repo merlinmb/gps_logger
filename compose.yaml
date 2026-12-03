@@ -57,6 +57,7 @@ services:
       influxdb:
         condition: service_healthy
     networks:
+      - edge
       - data
     healthcheck:
       test:
@@ -88,5 +89,6 @@ secrets:
     file: ./secrets/influx_api_token
 
 networks:
+  edge:
   data:
     internal: true
