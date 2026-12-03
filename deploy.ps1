@@ -209,6 +209,7 @@ done
         GPS_ADMIN_PASSWORD = (New-HexSecret)
         GPS_INGEST_TOKEN = (New-HexSecret)
         GPS_SESSION_SECRET = (New-HexSecret)
+        GPS_BIND_ADDRESS = "192.168.1.99"
         INFLUX_ADMIN_USERNAME = "gps-influx-admin"
         INFLUX_ADMIN_PASSWORD = (New-HexSecret)
         INFLUX_ADMIN_TOKEN = (New-HexSecret)
@@ -266,6 +267,7 @@ data_dir=$(get_env GPS_DATA_DIR)
 org=$(get_env INFLUX_ORG)
 bucket=$(get_env INFLUX_BUCKET)
 app_port=$(get_env GPS_APP_PORT)
+bind_address=$(get_env GPS_BIND_ADDRESS)
 mkdir -p "$data_dir/influxdb2" "$data_dir/influx-config" "$data_dir/state"
 docker compose up -d influxdb
 status=starting
@@ -313,8 +315,8 @@ if [ "$status" != healthy ]; then
     docker compose ps >&2
     exit 1
 fi
-curl -fsS "http://127.0.0.1:$app_port/healthz" >/dev/null
-auth_status=$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$app_port/api/latest")
+curl -fsS "http://$bind_address:$app_port/healthz" >/dev/null
+auth_status=$(curl -sS -o /dev/null -w '%{http_code}' "http://$bind_address:$app_port/api/latest")
 if [ "$auth_status" != 401 ]; then
     echo "Unauthenticated GPS API check failed." >&2
     exit 1
@@ -323,7 +325,7 @@ for name in gps_admin_username gps_admin_password gps_ingest_token gps_session_s
     rm -f "secrets/$name"
 done
 rmdir secrets 2>/dev/null || true
-echo "GPS Logger is healthy on 127.0.0.1:$app_port; unauthenticated API access is rejected."
+echo "GPS Logger is healthy on $bind_address:$app_port; unauthenticated API access is rejected."
 docker compose ps
 '@
     $deployScript = $deployScript.Replace("__REMOTE_DIRECTORY__", $target)

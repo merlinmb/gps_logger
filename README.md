@@ -6,8 +6,8 @@ in InfluxDB; the map never connects to InfluxDB directly.
 
 ## Services and data
 
-- Nginx terminates HTTPS and proxies requests to the app through a loopback-only
-  host port.
+- Nginx terminates HTTPS and proxies requests to the app through its
+  Homebridge LAN address.
 - The API accepts OwnTracks-style JSON Lines and JSON arrays at
   `POST /ingest/gps`.
 - InfluxDB 2.x is reachable only on the private Compose network.
@@ -24,9 +24,10 @@ devices.
 ## Public deployment on the Raspberry Pi
 
 Public access requires a real DNS name, an HTTPS virtual host in Nginx, and
-router forwarding for TCP ports 80 and 443. `homebridge.local` is not a
-public DNS name. Do not expose the API or InfluxDB ports directly, and do not
-use plain HTTP for public access.
+router forwarding for TCP ports 80 and 443 to Nginx. `homebridge.local` is not
+a public DNS name. InfluxDB is not exposed. The app listens on the configured
+Homebridge LAN address for the reverse proxy; do not forward its port 8765
+from the router or use it as a public endpoint.
 
 Run deployment from this repository on Windows PowerShell:
 
@@ -60,15 +61,18 @@ To deploy to a different SSH host or location:
 
 After deployment, check the services with
 `ssh pi@homebridge.local "cd /home/pi/portainer_data/gps_logger && docker compose ps"`.
-In the HTTPS server block for `gps.mgbeets.com`, proxy requests to the
-loopback-only app port and preserve the original client address and scheme:
+In Nginx Proxy Manager, set the Forward Hostname/IP to `192.168.1.99`, the
+Forward Port to `8765`, and the scheme to `http` for both GPS hostnames. The
+Pi address must match `GPS_BIND_ADDRESS` in `.env`. Preserve the original
+client address and HTTPS scheme in forwarded headers. A plain Nginx location
+block would use:
 In the HTTPS server block for `gps.mgbeets.com`, proxy requests to the
 loopback-only app port and preserve the original client address and scheme:
 
 ```nginx
 location / {
     client_max_body_size 2m;
-    proxy_pass http://127.0.0.1:8765;
+    proxy_pass http://192.168.1.99:8765;
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $remote_addr;
@@ -76,9 +80,9 @@ location / {
 }
 ```
 
-The host Nginx owns public ports 80 and 443; the Compose app port must remain
-loopback-only. The map uses OpenFreeMap's public tile service; map requests go
-directly from the browser to that service.
+The host Nginx owns public ports 80 and 443; keep router port forwarding
+limited to those ports. The map uses OpenFreeMap's public tile service; map
+requests go directly from the browser to that service.
 
 ## Device configuration
 
