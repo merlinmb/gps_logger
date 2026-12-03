@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="Sign in to view your private GPS map and trip history.">
+    <meta name="color-scheme" content="dark">
+    <title>Sign in · GPS Logger</title>
+    <link rel="stylesheet" href="/static/main.css">
+    <link rel="stylesheet" href="/static/login.css">
+    <script defer src="/static/login.js"></script>
+  </head>
+  <body class="login-page">
+    <main class="login-panel">
+      <a class="wordmark" href="/login">GPS Logger</a>
+      <h1>Sign in</h1>
+      <p class="login-intro">Your location history is private. Sign in to view it.</p>
+      <form id="login-form" novalidate>
+        <label for="username">Username</label>
+        <input class="text-field" id="username" name="username" type="text" autocomplete="username" required aria-required="true">
+        <label for="password">Password</label>
+        <input class="text-field" id="password" name="password" type="password" autocomplete="current-password" required aria-required="true">
+        <p class="form-message" id="login-message" role="status" aria-live="polite"></p>
+        <button class="button button--primary login-submit" id="login-button" type="submit">Sign in</button>
+      </form>
+    </main>
+  </body>
+</html>

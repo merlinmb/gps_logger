@@ -1,0 +1,92 @@
+services:
+  influxdb:
+    image: influxdb:2
+    restart: unless-stopped
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME_FILE: /run/secrets/influx_admin_username
+      DOCKER_INFLUXDB_INIT_PASSWORD_FILE: /run/secrets/influx_admin_password
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN_FILE: /run/secrets/influx_admin_token
+      DOCKER_INFLUXDB_INIT_ORG: ${INFLUX_ORG:-gps-logger}
+      DOCKER_INFLUXDB_INIT_BUCKET: ${INFLUX_BUCKET:-gps}
+    secrets:
+      - influx_admin_username
+      - influx_admin_password
+      - influx_admin_token
+    volumes:
+      - ${GPS_DATA_DIR:?Set GPS_DATA_DIR}/influxdb2:/var/lib/influxdb2
+      - ${GPS_DATA_DIR:?Set GPS_DATA_DIR}/influx-config:/etc/influxdb2
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD", "influx", "ping", "--host", "http://localhost:8086"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      - "127.0.0.1:${GPS_APP_PORT:-8765}:8000"
+    environment:
+      GPS_ADMIN_USERNAME_FILE: /run/secrets/gps_admin_username
+      GPS_ADMIN_PASSWORD_FILE: /run/secrets/gps_admin_password
+      GPS_INGEST_TOKEN_FILE: /run/secrets/gps_ingest_token
+      GPS_SESSION_SECRET_FILE: /run/secrets/gps_session_secret
+      INFLUX_TOKEN_FILE: /run/secrets/influx_api_token
+      INFLUX_URL: http://influxdb:8086
+      INFLUX_ORG: ${INFLUX_ORG:-gps-logger}
+      INFLUX_BUCKET: ${INFLUX_BUCKET:-gps}
+      GPS_DEVICE_ID: ${GPS_DEVICE_ID:-xiao-c6-01}
+      GPS_DATABASE_PATH: /data/gps.sqlite3
+      GPS_COOKIE_SECURE: "true"
+    secrets:
+      - gps_admin_username
+      - gps_admin_password
+      - gps_ingest_token
+      - gps_session_secret
+      - influx_api_token
+    volumes:
+      - ${GPS_DATA_DIR:?Set GPS_DATA_DIR}/state:/data
+    depends_on:
+      influxdb:
+        condition: service_healthy
+    networks:
+      - data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+secrets:
+  gps_admin_username:
+    file: ./secrets/gps_admin_username
+  gps_admin_password:
+    file: ./secrets/gps_admin_password
+  gps_ingest_token:
+    file: ./secrets/gps_ingest_token
+  gps_session_secret:
+    file: ./secrets/gps_session_secret
+  influx_admin_username:
+    file: ./secrets/influx_admin_username
+  influx_admin_password:
+    file: ./secrets/influx_admin_password
+  influx_admin_token:
+    file: ./secrets/influx_admin_token
+  influx_api_token:
+    file: ./secrets/influx_api_token
+
+networks:
+  data:
+    internal: true

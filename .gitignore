@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+*.token
+*.secret
+data/
+__pycache__/
+.pytest_cache/
+.hallmark/

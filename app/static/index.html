@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="A private map and trip history for your GPS logger.">
+    <meta name="color-scheme" content="dark">
+    <title>GPS Logger · Map</title>
+    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@6.20.0/dist/maplibre-gl.css">
+    <link rel="stylesheet" href="/static/main.css">
+    <script defer src="https://unpkg.com/maplibre-gl@6.20.0/dist/maplibre-gl.js"></script>
+    <script defer src="/static/app.js"></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <a class="wordmark" href="/" aria-label="GPS Logger home">GPS Logger</a>
+        <div class="topbar__actions">
+          <span class="refresh-note">Refreshes every 30 seconds</span>
+          <button class="button button--quiet" id="refresh-button" type="button">Refresh now</button>
+          <button class="button button--text" id="logout-button" type="button">Sign out</button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <section class="map-panel" aria-label="GPS map and track">
+          <div class="map-toolbar">
+            <div class="range-control" role="group" aria-label="Track time range">
+              <button class="range-button" type="button" data-range="24h" aria-pressed="true">24 hours</button>
+              <button class="range-button" type="button" data-range="7d" aria-pressed="false">7 days</button>
+              <button class="range-button" type="button" data-range="30d" aria-pressed="false">30 days</button>
+            </div>
+            <p class="track-summary" id="track-summary" role="status" aria-live="polite">Loading track</p>
+          </div>
+
+          <div class="map-wrap">
+            <div id="map" role="application" aria-label="GPS location map"></div>
+            <div class="map-message" id="map-message" role="status">
+              <h1>Waiting for the first fix</h1>
+              <p>The map will centre on your logger when it sends a location.</p>
+            </div>
+            <div class="map-error" id="map-error" role="alert" hidden>
+              <p>GPS data could not be loaded. Check the server connection, then retry.</p>
+            </div>
+          </div>
+        </section>
+
+        <aside class="details-panel" aria-label="Latest GPS fix">
+          <div class="panel-heading">
+            <h1>Latest fix</h1>
+            <p class="device-name" id="device-name">GPS device</p>
+          </div>
+          <div class="fix-state" id="fix-state" role="status" aria-live="polite">
+            <span class="skeleton-line"></span>
+            <span class="skeleton-line skeleton-line--short"></span>
+            <span class="skeleton-line"></span>
+          </div>
+          <dl class="fix-data" id="fix-data" hidden>
+            <div class="fix-data__position">
+              <dt>Position</dt>
+              <dd id="fix-position"></dd>
+            </div>
+            <div>
+              <dt>Altitude</dt>
+              <dd id="fix-altitude"></dd>
+            </div>
+            <div>
+              <dt>Speed</dt>
+              <dd id="fix-speed"></dd>
+            </div>
+            <div>
+              <dt>HDOP</dt>
+              <dd id="fix-hdop"></dd>
+            </div>
+            <div>
+              <dt>Satellites</dt>
+              <dd id="fix-satellites"></dd>
+            </div>
+            <div class="fix-data__time">
+              <dt>Recorded</dt>
+              <dd id="fix-time"></dd>
+            </div>
+          </dl>
+          <details class="history-list" id="history-list" hidden>
+            <summary id="history-list-summary">Fixes in this period</summary>
+            <ol id="history-fixes"></ol>
+          </details>
+          <div class="panel-foot">
+            <p>HDOP is the receiver’s dilution-of-precision value, not distance in metres.</p>
+            <p id="checked-at">Waiting for server</p>
+          </div>
+        </aside>
+      </main>
+    </div>
+    <div class="visually-hidden" id="maplibre-status" role="status" aria-live="polite"></div>
+  </body>
+</html>
