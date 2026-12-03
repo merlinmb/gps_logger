@@ -7,6 +7,9 @@ secrets/
 *.token
 *.secret
 data/
+influxdb2/
+influx-config/
+state/
 __pycache__/
 .pytest_cache/
 .hallmark/

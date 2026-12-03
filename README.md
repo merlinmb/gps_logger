@@ -28,66 +28,40 @@ router forwarding for TCP ports 80 and 443. `homebridge.local` is not a
 public DNS name. Do not expose the API or InfluxDB ports directly, and do not
 use plain HTTP for public access.
 
-Copy this project to `/home/pi/portainer_data/gps_logger` on
-`pi@homebridge.local`, then run the following there:
+Run deployment from this repository on Windows PowerShell:
 
-```sh
-cd /home/pi/portainer_data/gps_logger
-cp .env.example .env
+```powershell
+.\deploy.ps1
 ```
 
-Edit `.env` to keep `GPS_DATA_DIR=/home/pi/portainer_data/gps_logger`, set
-`GPS_APP_PORT` to an unused port, and set `PUID`/`PGID` to the values from
-`id -u pi` and `id -g pi`. The app port is bound to `127.0.0.1` only. Create
-secret files before starting Compose. Use a unique random token for device
-ingestion and a different random value for the session-signing secret:
+The script creates a local `.env` from `.env.example` when needed, generates
+missing credentials, and copies that ignored file to
+`pi@homebridge.local:/home/pi/portainer_data/gps_logger`. It updates the Pi's
+checkout from the latest `main`, starts InfluxDB, creates a GPS-bucket-scoped
+API token on first setup, then rebuilds and recreates the app container. It
+copies the completed `.env` back to this machine without printing its values.
+On the existing deployment, it first migrates the values from the legacy
+`secrets/` files into `.env`; after a healthy deployment those old files are
+removed.
 
-```sh
-mkdir -p secrets
-printf '%s\n' 'gps-admin' > secrets/gps_admin_username
-openssl rand -base64 32 > secrets/gps_admin_password
-openssl rand -hex 32 > secrets/gps_ingest_token
-openssl rand -hex 32 > secrets/gps_session_secret
-printf '%s\n' 'gps-influx-admin' > secrets/influx_admin_username
-openssl rand -base64 32 > secrets/influx_admin_password
-openssl rand -hex 32 > secrets/influx_admin_token
-touch secrets/influx_api_token
-chmod 600 secrets/*
-mkdir -p influxdb2 influx-config state
+Keep the local `.env` in a password manager or another protected backup.
+It contains the admin password, device upload token, InfluxDB credentials,
+and session secret. `.env` and `secrets/` are excluded from Git; the script
+restricts the local file to your Windows account and sets the Pi copy to
+mode `600`. Do not share or commit it. Changing the InfluxDB admin token in
+`.env` does not rotate the token of an already initialized database; keep
+the generated value backed up.
+
+To deploy to a different SSH host or location:
+
+```powershell
+.\deploy.ps1 -SshTarget pi@homebridge.local -RemoteDirectory /home/pi/portainer_data/gps_logger
 ```
 
-Set a memorable, unique admin password instead of leaving the generated value
-as an unknown random string. Store it in a password manager and keep the
-`secrets/` directory readable only by the server administrator. Never commit
-`.env` or `secrets/`.
-
-Start InfluxDB first, then create an API token restricted to the GPS bucket.
-The InfluxDB operator token stays inside the database container and is not
-given to the web API:
-
-```sh
-docker compose up -d influxdb
-docker compose exec influxdb influx bucket list --org gps-logger --name gps
-```
-
-Copy the bucket ID from the output, then create a token that can only read and
-write that bucket:
-
-```sh
-docker compose exec influxdb influx auth create \
-  --org gps-logger \
-  --read-bucket <bucket-id> \
-  --write-bucket <bucket-id>
-```
-
-Save the generated token in `secrets/influx_api_token`, then start the app:
-
-```sh
-chmod 600 secrets/influx_api_token
-docker compose up -d --build app
-```
-
-Check startup with `docker compose ps` and `docker compose logs app influxdb`.
+After deployment, check the services with
+`ssh pi@homebridge.local "cd /home/pi/portainer_data/gps_logger && docker compose ps"`.
+In the HTTPS server block for `gps.mgbeets.com`, proxy requests to the
+loopback-only app port and preserve the original client address and scheme:
 In the HTTPS server block for `gps.mgbeets.com`, proxy requests to the
 loopback-only app port and preserve the original client address and scheme:
 
@@ -106,11 +80,6 @@ The host Nginx owns public ports 80 and 443; the Compose app port must remain
 loopback-only. The map uses OpenFreeMap's public tile service; map requests go
 directly from the browser to that service.
 
-If configuring this in Portainer, deploy the Compose project from this
-directory, provide the `.env` values, and ensure the secret files and
-persistent directories exist on the host first. Configure the app with the
-bucket-scoped `influx_api_token`, never the InfluxDB operator token.
-
 ## Device configuration
 
 Set the logger's endpoint URL to:
@@ -120,7 +89,7 @@ https://gps.mgbeets.com/ingest/gps
 ```
 
 Set the payload format to `owntracks` (JSON Lines) or `json`, and set the
-bearer token to the exact contents of `secrets/gps_ingest_token`. The token
+bearer token to the value of `GPS_INGEST_TOKEN` in the local `.env`. The token
 is mandatory. A request is acknowledged only after the whole valid batch has
 been written to InfluxDB. Repeated uploads are deduplicated durably.
 
@@ -159,9 +128,9 @@ python -m pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-Deployment validation on the host:
+Deployment validation on the host (the deploy script handles these steps):
 
 ```sh
-docker compose config --quiet
-docker compose up -d --build
+docker compose --env-file .env config --quiet
+docker compose up -d --build --force-recreate app
 ```
