@@ -2,6 +2,9 @@
 
 const rangeDurations = { "24h": 24 * 60 * 60 * 1000, "7d": 7 * 86400000, "30d": 30 * 86400000 };
 const rangeButtons = [...document.querySelectorAll("[data-range]")];
+const apToggle = document.querySelector("#ap-toggle");
+const devicePicker = document.querySelector("#device-picker");
+const deviceSelect = document.querySelector("#device-select");
 const refreshButton = document.querySelector("#refresh-button");
 const logoutButton = document.querySelector("#logout-button");
 const trackSummary = document.querySelector("#track-summary");
@@ -16,6 +19,8 @@ const checkedAt = document.querySelector("#checked-at");
 const maplibreStatus = document.querySelector("#maplibre-status");
 let selectedRange = new URLSearchParams(location.search).get("range");
 if (!Object.hasOwn(rangeDurations, selectedRange)) selectedRange = "24h";
+let selectedDevice = new URLSearchParams(location.search).get("device");
+let showAccessPoints = true;
 
 let map;
 let mapReady = false;
@@ -58,6 +63,32 @@ function setSelectedRange(range, updateHistory = true) {
     history.pushState({ range }, "", url);
   }
   loadGpsData(true);
+}
+
+function setSelectedDevice(device) {
+  selectedDevice = device;
+  const url = new URL(location.href);
+  url.searchParams.set("device", device);
+  history.replaceState(history.state, "", url);
+  fittedRoute = false;
+  loadGpsData(true);
+}
+
+async function loadDevices() {
+  try {
+    const { devices } = await requestJson("/api/devices");
+    if (!devices.includes(selectedDevice)) selectedDevice = devices[0];
+    deviceSelect.replaceChildren(...devices.map((device) => new Option(device, device, false, device === selectedDevice)));
+    devicePicker.hidden = devices.length < 2;
+  } catch {
+    selectedDevice = null;
+  }
+}
+
+function setAccessPointVisibility(visible) {
+  showAccessPoints = visible;
+  apToggle.setAttribute("aria-pressed", String(visible));
+  if (mapReady) map.setLayoutProperty("wifi-aps", "visibility", visible ? "visible" : "none");
 }
 
 function formatNumber(value, digits = 1) {
@@ -128,9 +159,31 @@ function popupContent(properties) {
   return content;
 }
 
-function mapDataReady(collection, shouldFit) {
+function accessPointPopupContent(properties) {
+  const content = document.createElement("div");
+  content.className = "map-popup";
+  const name = document.createElement("strong");
+  name.textContent = properties.ssid || "Hidden network";
+  content.append(name);
+  const details = [
+    properties.bssid,
+    `${properties.rssi} dBm · channel ${properties.channel}${properties.wifi6 ? " · Wi-Fi 6" : ""}`,
+    properties.auth,
+    `Strongest ${formatTimestamp(properties.time)}`,
+  ];
+  for (const text of details) {
+    if (!text) continue;
+    const line = document.createElement("span");
+    line.textContent = text;
+    content.append(line);
+  }
+  return content;
+}
+
+function mapDataReady(collection, accessPoints, shouldFit) {
   if (!mapReady) return;
   map.getSource("gps-track").setData(collection);
+  map.getSource("wifi-aps").setData(accessPoints || { type: "FeatureCollection", features: [] });
   const pointFeatures = collection.features.filter((feature) => feature.geometry.type === "Point");
   mapMessage.hidden = true;
   mapError.hidden = true;
@@ -186,9 +239,13 @@ async function loadGpsData(fitRoute = false) {
     const stop = new Date();
     const start = new Date(stop.getTime() - rangeDurations[selectedRange]);
     const query = new URLSearchParams({ from: start.toISOString(), to: stop.toISOString() });
-    const [latest, track] = await Promise.all([
-      requestJson("/api/latest"),
+    if (selectedDevice) query.set("device", selectedDevice);
+    const deviceQuery = selectedDevice ? `?${new URLSearchParams({ device: selectedDevice })}` : "";
+    // Access points are optional: a failure there must not hide the track.
+    const [latest, track, accessPoints] = await Promise.all([
+      requestJson(`/api/latest${deviceQuery}`),
       requestJson(`/api/track?${query.toString()}`),
+      requestJson(`/api/wifi?${query.toString()}`).catch((error) => ({ error })),
     ]);
 
     document.querySelector("#device-name").textContent = latest.device;
@@ -196,10 +253,15 @@ async function loadGpsData(fitRoute = false) {
     showMapMessage(Boolean(latest.fix));
     const points = track.features.filter((feature) => feature.geometry.type === "Point");
     setHistory(track.features);
-    trackSummary.textContent = points.length
-      ? `${points.length} ${points.length === 1 ? "fix" : "fixes"} in this period`
-      : "No fixes in this period";
-    mapDataReady(track, fitRoute);
+    const fixText = points.length
+      ? `${points.length} ${points.length === 1 ? "fix" : "fixes"}`
+      : "No fixes";
+    const apCount = accessPoints.error ? 0 : accessPoints.features.length;
+    const apText = accessPoints.error
+      ? "access points unavailable"
+      : `${apCount} ${apCount === 1 ? "access point" : "access points"}`;
+    trackSummary.textContent = `${fixText} · ${apText} in this period`;
+    mapDataReady(track, accessPoints.error ? null : accessPoints, fitRoute);
     if (!latest.fix) showMapMessage(false);
     checkedAt.textContent = `Checked ${new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).format(stop)}`;
   } catch (error) {
@@ -250,6 +312,23 @@ function initializeMap() {
         "line-opacity": 0.9,
       },
     });
+    map.addSource("wifi-aps", {
+      type: "geojson",
+      data: { type: "FeatureCollection", features: [] },
+    });
+    map.addLayer({
+      id: "wifi-aps",
+      type: "circle",
+      source: "wifi-aps",
+      layout: { visibility: showAccessPoints ? "visible" : "none" },
+      paint: {
+        "circle-radius": 4,
+        "circle-color": colorAsRgb("--color-success"),
+        "circle-opacity": 0.85,
+        "circle-stroke-color": colorAsRgb("--color-paper"),
+        "circle-stroke-width": 1,
+      },
+    });
     map.addLayer({
       id: "gps-fixes",
       type: "circle",
@@ -278,8 +357,18 @@ function initializeMap() {
       .setDOMContent(popupContent(feature.properties))
       .addTo(map);
   });
-  map.on("mouseenter", "gps-fixes", () => { map.getCanvas().style.cursor = "pointer"; });
-  map.on("mouseleave", "gps-fixes", () => { map.getCanvas().style.cursor = ""; });
+  map.on("click", "wifi-aps", (event) => {
+    const feature = event.features && event.features[0];
+    if (!feature) return;
+    new maplibregl.Popup({ closeButton: true, maxWidth: "280px" })
+      .setLngLat(feature.geometry.coordinates)
+      .setDOMContent(accessPointPopupContent(feature.properties))
+      .addTo(map);
+  });
+  for (const layer of ["gps-fixes", "wifi-aps"]) {
+    map.on("mouseenter", layer, () => { map.getCanvas().style.cursor = "pointer"; });
+    map.on("mouseleave", layer, () => { map.getCanvas().style.cursor = ""; });
+  }
   map.on("error", (event) => {
     if (event.error && !mapReady) {
       mapError.hidden = false;
@@ -293,6 +382,8 @@ rangeButtons.forEach((button) => {
   button.addEventListener("click", () => setSelectedRange(button.dataset.range));
 });
 refreshButton.addEventListener("click", () => loadGpsData(false));
+apToggle.addEventListener("click", () => setAccessPointVisibility(!showAccessPoints));
+deviceSelect.addEventListener("change", () => setSelectedDevice(deviceSelect.value));
 logoutButton.addEventListener("click", async () => {
   logoutButton.disabled = true;
   try {
@@ -314,4 +405,4 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !requestInFlight) loadGpsData(false);
 });
 
-initializeMap();
+loadDevices().then(initializeMap);

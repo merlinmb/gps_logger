@@ -39,6 +39,7 @@ services:
       INFLUX_ORG: ${INFLUX_ORG:-gps-logger}
       INFLUX_BUCKET: ${INFLUX_BUCKET:-gps}
       GPS_DEVICE_ID: ${GPS_DEVICE_ID:-xiao-c6-01}
+      GPS_EXTRA_DEVICES: ${GPS_EXTRA_DEVICES:-}
       GPS_DATABASE_PATH: /data/gps.sqlite3
       GPS_COOKIE_SECURE: "true"
     volumes:

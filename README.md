@@ -9,17 +9,20 @@ in InfluxDB; the map never connects to InfluxDB directly.
 - Nginx terminates HTTPS and proxies requests to the app through its
   Homebridge LAN address.
 - The API accepts OwnTracks-style JSON Lines and JSON arrays at
-  `POST /ingest/gps`.
+  `POST /ingest/gps`: GPS fixes (`_type: "location"`) and Wi-Fi access-point
+  sightings (`_type: "wifi"`).
 - InfluxDB 2.x is reachable only on the private Compose network.
 - A SQLite database stores upload deduplication keys and short-lived,
   one-way-hashed login rate-limit keys.
 - Persistent data lives below `/home/pi/portainer_data/gps_logger`:
   `influxdb2`, `influx-config`, and `state`.
 
-The configured `GPS_DEVICE_ID` is the server-assigned device identity. It is
-not derived from the payload's `tid`, which is not unique across trackers.
-Give every tracker a distinct identity and upload token before adding more
-devices.
+The configured `GPS_DEVICE_ID` is the server-assigned device identity for
+`GPS_INGEST_TOKEN`. More trackers are listed in `GPS_EXTRA_DEVICES` as
+`device-id=token` pairs separated by commas; the deployment script creates
+`m5-plus2-01` with its own token when the value is blank. The server picks the
+device from the upload token, never from the payload's `tid`, which is not
+unique across trackers. Every device ID and token must be distinct.
 
 ## Public deployment on the Raspberry Pi
 
@@ -95,9 +98,21 @@ https://gps.mgbeets.com/ingest/gps
 Do not use the bare host URL: `/` serves the web app, while `/ingest/gps` is the
 authenticated GPS upload endpoint.
 
-Set the payload format to `owntracks` (JSON Lines) or `json`, and set the
-bearer token to the value of `GPS_INGEST_TOKEN` in the local `.env`. The token
-is mandatory. A request is acknowledged only after the whole valid batch has
+Set the payload format to `owntracks` (JSON Lines) or `json`. Give the XIAO
+ESP32-C6 the `GPS_INGEST_TOKEN` value and the M5StickC Plus2 the token after
+`m5-plus2-01=` in `GPS_EXTRA_DEVICES`. A token is mandatory; a device that
+uses another device's token is stored under that device.
+
+Access-point records use the same endpoint and token:
+
+```json
+{"_type":"wifi","tid":"C6","tst":1764777600,"bssid":"aa:bb:cc:dd:ee:ff","ssid":"Cafe","rssi":-61,"ch":6,"auth":"WPA2_PSK","lat":47.6205,"lon":-122.3493,"alt":18.2,"acc":0.9,"ax":true}
+```
+
+`bssid`, `rssi` (-128 to 0), `lat`, `lon`, `tid`, and `tst` are required;
+`ssid` is at most 32 characters and may be empty for hidden networks; `ax`
+marks Wi-Fi 6. Invalid UTF-8 in a payload is replaced instead of rejected,
+because SSIDs are arbitrary bytes. A request is acknowledged only after the whole valid batch has
 been written to InfluxDB. Repeated uploads are deduplicated durably.
 
 The firmware currently accepts HTTPS without validating the certificate.
@@ -106,11 +121,17 @@ to the firmware.
 
 ## Browser and API
 
-- `GET /api/latest` returns the latest fix for the configured device.
+- `GET /api/devices` lists the configured device IDs; the first is the
+  default for the endpoints below, which all accept `?device=<id>`.
+- `GET /api/latest` returns the latest fix for a device.
 - `GET /api/track?from=<ISO-time>&to=<ISO-time>` returns a GeoJSON
   `FeatureCollection` for the requested interval, ordered by time. Point
   coordinates are `[longitude, latitude]`.
-- Both read endpoints require a signed, HTTP-only, secure, same-site session
+- `GET /api/wifi?from=<ISO-time>&to=<ISO-time>` returns one GeoJSON point per
+  access point (BSSID) seen in the interval, placed at its strongest-signal
+  sighting. The map shows these as a layer that the Access points button
+  toggles.
+- The read endpoints require a signed, HTTP-only, secure, same-site session
   cookie created by a valid username and password login.
 - Failed login attempts are rate-limited per client address. GPS reads are
   never served to unauthenticated users.

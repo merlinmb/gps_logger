@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -26,6 +27,7 @@ from influxdb_client.rest import ApiException
 from starlette.concurrency import run_in_threadpool
 from urllib3.exceptions import HTTPError as UrllibHTTPError
 
+logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
 logger = logging.getLogger("gps_logger")
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -36,6 +38,9 @@ MAX_REQUEST_BYTES = 1_048_576
 MAX_RECORDS_PER_BATCH = 5_000
 MAX_TRACK_DAYS = 366
 MAX_TRACK_RECORDS = 10_000
+MAX_WIFI_ACCESS_POINTS = 20_000
+DEVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+BSSID_PATTERN = re.compile(r"^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$")
 LOGIN_WINDOW_SECONDS = 900
 MAX_LOGIN_FAILURES = 10
 
@@ -61,6 +66,22 @@ def _required_setting(name: str, default: str | None = None) -> str:
     return value.strip()
 
 
+def _parse_extra_devices(value: str) -> tuple[tuple[str, str], ...]:
+    devices = []
+    for entry in value.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        device_id, separator, token = entry.partition("=")
+        device_id, token = device_id.strip(), token.strip()
+        if not separator or not DEVICE_ID_PATTERN.match(device_id):
+            raise RuntimeError("GPS_EXTRA_DEVICES entries must look like device-id=token")
+        if len(token) < 32:
+            raise RuntimeError(f"The upload token for {device_id} must contain at least 32 characters")
+        devices.append((device_id, token))
+    return tuple(devices)
+
+
 def _env_bool(name: str, default: bool) -> bool:
     value = os.environ.get(name)
     if value is None:
@@ -84,6 +105,16 @@ class Settings:
     database_path: Path
     cookie_secure: bool = True
     session_ttl_seconds: int = 43_200
+    extra_devices: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def devices(self) -> tuple[tuple[str, str], ...]:
+        """(device_id, upload_token) pairs; the first is the default device."""
+        return ((self.device_id, self.ingest_token),) + self.extra_devices
+
+    @property
+    def device_ids(self) -> list[str]:
+        return [device_id for device_id, _token in self.devices]
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -109,6 +140,17 @@ class Settings:
         if not 300 <= session_ttl_seconds <= 86_400:
             raise RuntimeError("GPS_SESSION_TTL_SECONDS must be between 300 and 86400")
 
+        device_id = _required_setting("GPS_DEVICE_ID", "xiao-c6-01")
+        if not DEVICE_ID_PATTERN.match(device_id):
+            raise RuntimeError("GPS_DEVICE_ID may only contain letters, digits, '.', '_' and '-'")
+        extra_devices = _parse_extra_devices(os.environ.get("GPS_EXTRA_DEVICES", ""))
+        all_ids = [device_id] + [extra_id for extra_id, _token in extra_devices]
+        all_tokens = [ingest_token] + [token for _extra_id, token in extra_devices]
+        if len(set(all_ids)) != len(all_ids):
+            raise RuntimeError("Every GPS device needs a distinct ID")
+        if len(set(all_tokens)) != len(all_tokens):
+            raise RuntimeError("Every GPS device needs a distinct upload token")
+
         return cls(
             admin_username=admin_username,
             admin_password=admin_password,
@@ -118,10 +160,11 @@ class Settings:
             influx_token=influx_token,
             influx_org=_required_setting("INFLUX_ORG", "gps-logger"),
             influx_bucket=_required_setting("INFLUX_BUCKET", "gps"),
-            device_id=_required_setting("GPS_DEVICE_ID", "xiao-c6-01"),
+            device_id=device_id,
             database_path=Path(os.environ.get("GPS_DATABASE_PATH", "/data/gps.sqlite3")),
             cookie_secure=_env_bool("GPS_COOKIE_SECURE", True),
             session_ttl_seconds=session_ttl_seconds,
+            extra_devices=extra_devices,
         )
 
 
@@ -167,12 +210,7 @@ def _number(value: Any, name: str, *, default: float | None = None) -> float:
     return number
 
 
-def _normalize_record(record: Any) -> dict[str, Any]:
-    if not isinstance(record, dict):
-        raise ValueError("Each GPS record must be a JSON object")
-    if record.get("_type") != "location":
-        raise ValueError("_type must be location")
-
+def _normalize_common(record: dict[str, Any]) -> dict[str, Any]:
     tid = record.get("tid")
     if not isinstance(tid, str) or not tid.strip() or len(tid) > 32:
         raise ValueError("tid must be a non-empty string of at most 32 characters")
@@ -190,23 +228,17 @@ def _normalize_record(record: Any) -> dict[str, Any]:
 
     altitude = _number(record.get("alt"), "alt", default=0)
     hdop = _number(record.get("acc"), "acc", default=0)
-    speed = _number(record.get("vac"), "vac", default=0)
-    satellite_value = _number(record.get("sat"), "sat", default=0)
-    if hdop < 0 or speed < 0:
-        raise ValueError("acc and vac cannot be negative")
-    if not satellite_value.is_integer() or not 0 <= satellite_value <= 128:
-        raise ValueError("sat must be a whole number between 0 and 128")
+    if hdop < 0:
+        raise ValueError("acc cannot be negative")
 
     normalized: dict[str, Any] = {
-        "_type": "location",
+        "_type": record["_type"],
         "tid": tid.strip(),
         "tst": tst,
         "lat": latitude,
         "lon": longitude,
         "alt": altitude,
         "acc": hdop,
-        "vac": speed,
-        "sat": int(satellite_value),
     }
     device_ts = record.get("ts")
     if device_ts is not None:
@@ -216,11 +248,66 @@ def _normalize_record(record: Any) -> dict[str, Any]:
     return normalized
 
 
+def _whole_number(value: Any, name: str, low: int, high: int, *, default: int | None = None) -> int:
+    number = _number(value, name, default=default)
+    if not number.is_integer() or not low <= number <= high:
+        raise ValueError(f"{name} must be a whole number between {low} and {high}")
+    return int(number)
+
+
+def _normalize_location(record: dict[str, Any]) -> dict[str, Any]:
+    normalized = _normalize_common(record)
+    speed = _number(record.get("vac"), "vac", default=0)
+    if speed < 0:
+        raise ValueError("vac cannot be negative")
+    normalized["vac"] = speed
+    normalized["sat"] = _whole_number(record.get("sat"), "sat", 0, 128, default=0)
+    return normalized
+
+
+def _normalize_wifi(record: dict[str, Any]) -> dict[str, Any]:
+    normalized = _normalize_common(record)
+    bssid = record.get("bssid")
+    if not isinstance(bssid, str) or not BSSID_PATTERN.match(bssid.lower()):
+        raise ValueError("bssid must be a MAC address such as aa:bb:cc:dd:ee:ff")
+    ssid = record.get("ssid", "")
+    if not isinstance(ssid, str) or len(ssid) > 32:
+        raise ValueError("ssid must be a string of at most 32 characters")
+    auth = record.get("auth", "")
+    if not isinstance(auth, str) or len(auth) > 32:
+        raise ValueError("auth must be a string of at most 32 characters")
+    normalized.update(
+        {
+            "bssid": bssid.lower(),
+            "ssid": ssid,
+            "rssi": _whole_number(record.get("rssi"), "rssi", -128, 0),
+            "ch": _whole_number(record.get("ch"), "ch", 0, 255, default=0),
+            "auth": auth,
+        }
+    )
+    wifi6 = record.get("ax")
+    if wifi6 is not None:
+        if not isinstance(wifi6, bool):
+            raise ValueError("ax must be true or false")
+        normalized["ax"] = wifi6
+    return normalized
+
+
+def _normalize_record(record: Any) -> dict[str, Any]:
+    if not isinstance(record, dict):
+        raise ValueError("Each record must be a JSON object")
+    record_type = record.get("_type")
+    if record_type == "location":
+        return _normalize_location(record)
+    if record_type == "wifi":
+        return _normalize_wifi(record)
+    raise ValueError("_type must be location or wifi")
+
+
 def parse_payload(content_type: str, body: bytes) -> list[dict[str, Any]]:
-    try:
-        text = body.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise HTTPException(status_code=400, detail="GPS payload must be UTF-8") from exc
+    # SSIDs are arbitrary bytes; replace invalid UTF-8 rather than rejecting the
+    # batch, which the device would otherwise retry forever.
+    text = body.decode("utf-8", errors="replace")
 
     media_type = content_type.split(";", 1)[0].strip().lower()
     raw_records: list[Any]
@@ -354,9 +441,14 @@ def _point_digest(device_id: str, record: dict[str, Any]) -> str:
     return hashlib.sha256(f"{device_id}\0{canonical}".encode("utf-8")).hexdigest()
 
 
+def _series_key(device_id: str, record: dict[str, Any]) -> str:
+    # GPS fixes keep the bare device ID so existing deduplication rows stay valid.
+    return device_id if record["_type"] == "location" else f"{device_id}#wifi"
+
+
 def _point_timestamp(
     connection: sqlite3.Connection,
-    device_id: str,
+    series_key: str,
     record: dict[str, Any],
     ingestion_time_ns: int,
 ) -> int:
@@ -371,15 +463,17 @@ def _point_timestamp(
         SELECT MAX(point_ns) FROM gps_dedup
         WHERE device_id = ? AND point_ns >= ? AND point_ns < ?
         """,
-        (device_id, second_start, second_end),
+        (series_key, second_start, second_end),
     ).fetchone()
     point_ns = second_start if row is None or row[0] is None else row[0] + 1
     if point_ns >= second_end:
-        raise HTTPException(status_code=503, detail="Too many GPS fixes share one timestamp")
+        raise HTTPException(status_code=503, detail="Too many records share one timestamp")
     return point_ns
 
 
 def _influx_point(device_id: str, record: dict[str, Any], point_ns: int) -> Point:
+    if record["_type"] == "wifi":
+        return _wifi_point(device_id, record, point_ns)
     point = (
         Point("gps")
         .tag("device", device_id)
@@ -398,16 +492,41 @@ def _influx_point(device_id: str, record: dict[str, Any], point_ns: int) -> Poin
     return point
 
 
+def _wifi_point(device_id: str, record: dict[str, Any], point_ns: int) -> Point:
+    # BSSID is a field, not a tag, to keep series cardinality low while wardriving.
+    point = (
+        Point("wifi")
+        .tag("device", device_id)
+        .tag("tid", record["tid"])
+        .field("bssid", record["bssid"])
+        .field("ssid", record["ssid"])
+        .field("rssi", record["rssi"])
+        .field("channel", record["ch"])
+        .field("auth", record["auth"])
+        .field("lat", record["lat"])
+        .field("lon", record["lon"])
+        .field("alt_m", record["alt"])
+        .field("hdop", record["acc"])
+        .field("device_tst_s", record["tst"])
+        .time(point_ns, WritePrecision.NS)
+    )
+    if "ts" in record:
+        point.field("device_ts", record["ts"])
+    if "ax" in record:
+        point.field("wifi6", record["ax"])
+    return point
+
+
 def _flux_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=True)
 
 
-def _flux_base(settings: Settings) -> str:
+def _flux_base(settings: Settings, device_id: str) -> str:
     return (
         f'from(bucket: {_flux_string(settings.influx_bucket)})\n'
         '|> range(start: 0)\n'
         '|> filter(fn: (r) => r._measurement == "gps" and '
-        f'r.device == {_flux_string(settings.device_id)})\n'
+        f'r.device == {_flux_string(device_id)})\n'
         '|> filter(fn: (r) => r._field == "lat" or r._field == "lon" or '
         'r._field == "alt_m" or r._field == "hdop" or r._field == "speed_kmh" or '
         'r._field == "satellites" or r._field == "device_tst_s" or r._field == "device_ts")\n'
@@ -415,15 +534,19 @@ def _flux_base(settings: Settings) -> str:
     )
 
 
+def _record_time(record: Any) -> str:
+    point_time = record.get_time()
+    if not isinstance(point_time, datetime):
+        raise HTTPException(status_code=502, detail="InfluxDB returned a point without a timestamp")
+    if point_time.tzinfo is None:
+        point_time = point_time.replace(tzinfo=timezone.utc)
+    return point_time.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 def _fix_from_record(record: Any) -> dict[str, Any]:
     values = record.values
-    fix_time = record.get_time()
-    if not isinstance(fix_time, datetime):
-        raise HTTPException(status_code=502, detail="InfluxDB returned a GPS point without a timestamp")
-    if fix_time.tzinfo is None:
-        fix_time = fix_time.replace(tzinfo=timezone.utc)
     return {
-        "time": fix_time.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "time": _record_time(record),
         "lat": values.get("lat"),
         "lon": values.get("lon"),
         "alt_m": values.get("alt_m"),
@@ -435,7 +558,26 @@ def _fix_from_record(record: Any) -> dict[str, Any]:
     }
 
 
+def _access_point_from_record(record: Any) -> dict[str, Any]:
+    values = record.values
+    return {
+        "time": _record_time(record),
+        "bssid": values.get("bssid"),
+        "ssid": values.get("ssid"),
+        "rssi": values.get("rssi"),
+        "channel": values.get("channel"),
+        "auth": values.get("auth"),
+        "wifi6": values.get("wifi6"),
+        "lat": values.get("lat"),
+        "lon": values.get("lon"),
+    }
+
+
 async def _query_fixes(request: Request, flux: str) -> list[dict[str, Any]]:
+    return await _query_records(request, flux, _fix_from_record)
+
+
+async def _query_records(request: Request, flux: str, convert: Any) -> list[dict[str, Any]]:
     settings: Settings = request.app.state.settings
     try:
         tables = await run_in_threadpool(
@@ -446,7 +588,7 @@ async def _query_fixes(request: Request, flux: str) -> list[dict[str, Any]]:
     except (InfluxDBError, ApiException, UrllibHTTPError) as exc:
         logger.exception("InfluxDB query failed")
         raise HTTPException(status_code=503, detail="GPS history is temporarily unavailable") from exc
-    return [_fix_from_record(record) for table in tables for record in table.records]
+    return [convert(record) for table in tables for record in table.records]
 
 
 async def _read_limited_body(
@@ -491,6 +633,44 @@ def _parse_login_body(content_type: str, raw_body: bytes) -> tuple[str, str]:
     if len(username) > 256 or len(password) > 256:
         raise HTTPException(status_code=400, detail="Username or password is too long")
     return username, password
+
+
+def _device_for_token(settings: Settings, authorization: str) -> str | None:
+    scheme, separator, supplied_token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not separator:
+        return None
+    supplied = supplied_token.strip().encode("utf-8")
+    matched = None
+    for device_id, token in settings.devices:
+        # Compare against every token so timing does not reveal which one matched.
+        if hmac.compare_digest(supplied, token.encode("utf-8")):
+            matched = device_id
+    return matched
+
+
+def _resolve_device(settings: Settings, device: str | None) -> str:
+    if device is None:
+        return settings.device_id
+    if device not in settings.device_ids:
+        raise HTTPException(status_code=404, detail="GPS device was not found")
+    return device
+
+
+def _time_range(from_time: str | None, to_time: str | None) -> tuple[str, str]:
+    now = datetime.now(timezone.utc)
+    start = _parse_time(from_time, now - timedelta(days=7), "from")
+    stop = _parse_time(to_time, now, "to")
+    if stop <= start:
+        raise HTTPException(status_code=422, detail="to must be later than from")
+    if stop - start > timedelta(days=MAX_TRACK_DAYS):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Track range cannot exceed {MAX_TRACK_DAYS} days",
+        )
+    return (
+        start.isoformat().replace("+00:00", "Z"),
+        stop.isoformat().replace("+00:00", "Z"),
+    )
 
 
 def create_app(
@@ -637,17 +817,25 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         return response
 
-    @application.get("/api/latest")
-    async def latest(request: Request) -> dict[str, Any]:
+    @application.get("/api/devices")
+    async def devices(request: Request) -> dict[str, Any]:
         active_settings: Settings = request.app.state.settings
         if not _valid_session(active_settings, request.cookies.get(SESSION_COOKIE)):
             raise HTTPException(status_code=401, detail="Sign in to view GPS data")
+        return {"devices": active_settings.device_ids}
+
+    @application.get("/api/latest")
+    async def latest(request: Request, device: str | None = None) -> dict[str, Any]:
+        active_settings: Settings = request.app.state.settings
+        if not _valid_session(active_settings, request.cookies.get(SESSION_COOKIE)):
+            raise HTTPException(status_code=401, detail="Sign in to view GPS data")
+        device_id = _resolve_device(active_settings, device)
         query = (
-            _flux_base(active_settings)
+            _flux_base(active_settings, device_id)
             + '\n|> sort(columns: ["_time"], desc: true)\n|> limit(n: 1)'
         )
         fixes = await _query_fixes(request, query)
-        return {"device": active_settings.device_id, "fix": fixes[0] if fixes else None}
+        return {"device": device_id, "fix": fixes[0] if fixes else None}
 
     @application.get("/api/track")
     async def track(
@@ -659,28 +847,14 @@ def create_app(
         active_settings: Settings = request.app.state.settings
         if not _valid_session(active_settings, request.cookies.get(SESSION_COOKIE)):
             raise HTTPException(status_code=401, detail="Sign in to view GPS data")
-        if device is not None and device != active_settings.device_id:
-            raise HTTPException(status_code=404, detail="GPS device was not found")
-
-        now = datetime.now(timezone.utc)
-        start = _parse_time(from_time, now - timedelta(days=7), "from")
-        stop = _parse_time(to_time, now, "to")
-        if stop <= start:
-            raise HTTPException(status_code=422, detail="to must be later than from")
-        if stop - start > timedelta(days=MAX_TRACK_DAYS):
-            raise HTTPException(
-                status_code=422,
-                detail=f"Track range cannot exceed {MAX_TRACK_DAYS} days",
-            )
-
-        start_text = start.isoformat().replace("+00:00", "Z")
-        stop_text = stop.isoformat().replace("+00:00", "Z")
+        device_id = _resolve_device(active_settings, device)
+        start_text, stop_text = _time_range(from_time, to_time)
         query = (
             f'from(bucket: {_flux_string(active_settings.influx_bucket)})\n'
             f'|> range(start: time(v: {_flux_string(start_text)}), '
             f'stop: time(v: {_flux_string(stop_text)}))\n'
             '|> filter(fn: (r) => r._measurement == "gps" and '
-            f'r.device == {_flux_string(active_settings.device_id)})\n'
+            f'r.device == {_flux_string(device_id)})\n'
             '|> filter(fn: (r) => r._field == "lat" or r._field == "lon" or '
             'r._field == "alt_m" or r._field == "hdop" or r._field == "speed_kmh" or '
             'r._field == "satellites" or r._field == "device_tst_s" or r._field == "device_ts")\n'
@@ -720,24 +894,61 @@ def create_app(
             )
         return {
             "type": "FeatureCollection",
-            "device": active_settings.device_id,
+            "device": device_id,
             "features": features,
         }
+
+    @application.get("/api/wifi")
+    async def wifi(
+        request: Request,
+        from_time: str | None = Query(default=None, alias="from"),
+        to_time: str | None = Query(default=None, alias="to"),
+        device: str | None = None,
+    ) -> dict[str, Any]:
+        active_settings: Settings = request.app.state.settings
+        if not _valid_session(active_settings, request.cookies.get(SESSION_COOKIE)):
+            raise HTTPException(status_code=401, detail="Sign in to view GPS data")
+        device_id = _resolve_device(active_settings, device)
+        start_text, stop_text = _time_range(from_time, to_time)
+        # One feature per BSSID, placed at its strongest-signal observation,
+        # which is the best single estimate of where the access point is.
+        query = (
+            f'from(bucket: {_flux_string(active_settings.influx_bucket)})\n'
+            f'|> range(start: time(v: {_flux_string(start_text)}), '
+            f'stop: time(v: {_flux_string(stop_text)}))\n'
+            '|> filter(fn: (r) => r._measurement == "wifi" and '
+            f'r.device == {_flux_string(device_id)})\n'
+            '|> filter(fn: (r) => r._field == "bssid" or r._field == "ssid" or '
+            'r._field == "rssi" or r._field == "channel" or r._field == "auth" or '
+            'r._field == "wifi6" or r._field == "lat" or r._field == "lon")\n'
+            '|> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")\n'
+            '|> group(columns: ["bssid"])\n'
+            '|> max(column: "rssi")\n'
+            '|> group()\n'
+            f"|> limit(n: {MAX_WIFI_ACCESS_POINTS + 1})"
+        )
+        access_points = await _query_records(request, query, _access_point_from_record)
+        if len(access_points) > MAX_WIFI_ACCESS_POINTS:
+            raise HTTPException(
+                status_code=422,
+                detail="This range contains too many access points. Choose a shorter period.",
+            )
+        features = [
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [ap["lon"], ap["lat"]]},
+                "properties": {**ap, "kind": "access_point"},
+            }
+            for ap in access_points
+            if ap["lat"] is not None and ap["lon"] is not None
+        ]
+        return {"type": "FeatureCollection", "device": device_id, "features": features}
 
     @application.post("/ingest/gps")
     async def ingest_gps(request: Request) -> JSONResponse:
         active_settings: Settings = request.app.state.settings
-        authorization = request.headers.get("authorization", "")
-        scheme, separator, supplied_token = authorization.partition(" ")
-        token_matches = (
-            scheme.lower() == "bearer"
-            and bool(separator)
-            and hmac.compare_digest(
-                supplied_token.strip().encode("utf-8"),
-                active_settings.ingest_token.encode("utf-8"),
-            )
-        )
-        if not token_matches:
+        device_id = _device_for_token(active_settings, request.headers.get("authorization", ""))
+        if device_id is None:
             raise HTTPException(status_code=401, detail="A valid GPS bearer token is required")
 
         body = await _read_limited_body(request)
@@ -750,7 +961,7 @@ def create_app(
             connection.execute("BEGIN IMMEDIATE")
             ingestion_time_ns = time.time_ns()
             for record in records:
-                digest = _point_digest(active_settings.device_id, record)
+                digest = _point_digest(device_id, record)
                 existing = connection.execute(
                     "SELECT 1 FROM gps_dedup WHERE digest = ?",
                     (digest,),
@@ -758,17 +969,18 @@ def create_app(
                 if existing:
                     duplicates += 1
                     continue
+                series_key = _series_key(device_id, record)
                 point_ns = _point_timestamp(
                     connection,
-                    active_settings.device_id,
+                    series_key,
                     record,
                     ingestion_time_ns,
                 )
                 connection.execute(
                     "INSERT INTO gps_dedup (digest, device_id, point_ns) VALUES (?, ?, ?)",
-                    (digest, active_settings.device_id, point_ns),
+                    (digest, series_key, point_ns),
                 )
-                points.append(_influx_point(active_settings.device_id, record, point_ns))
+                points.append(_influx_point(device_id, record, point_ns))
 
             if points:
                 try:
@@ -780,7 +992,7 @@ def create_app(
                         write_precision=WritePrecision.NS,
                     )
                 except (InfluxDBError, ApiException, UrllibHTTPError) as exc:
-                    logger.exception("InfluxDB GPS batch write failed")
+                    logger.exception("InfluxDB batch write failed for %s", device_id)
                     raise HTTPException(
                         status_code=503,
                         detail="GPS batch was not stored. The device should retry.",
@@ -789,6 +1001,12 @@ def create_app(
         finally:
             connection.close()
 
+        logger.info(
+            "Ingested %d new and %d duplicate records from %s",
+            len(points),
+            duplicates,
+            device_id,
+        )
         response = JSONResponse(
             {
                 "accepted": len(points),

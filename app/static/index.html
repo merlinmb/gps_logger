@@ -25,10 +25,17 @@
       <main class="workspace">
         <section class="map-panel" aria-label="GPS map and track">
           <div class="map-toolbar">
-            <div class="range-control" role="group" aria-label="Track time range">
-              <button class="range-button" type="button" data-range="24h" aria-pressed="true">24 hours</button>
-              <button class="range-button" type="button" data-range="7d" aria-pressed="false">7 days</button>
-              <button class="range-button" type="button" data-range="30d" aria-pressed="false">30 days</button>
+            <div class="map-controls">
+              <div class="range-control" role="group" aria-label="Track time range">
+                <button class="range-button" type="button" data-range="24h" aria-pressed="true">24 hours</button>
+                <button class="range-button" type="button" data-range="7d" aria-pressed="false">7 days</button>
+                <button class="range-button" type="button" data-range="30d" aria-pressed="false">30 days</button>
+              </div>
+              <button class="range-button range-button--solo" id="ap-toggle" type="button" aria-pressed="true">Access points</button>
+              <label class="device-picker" id="device-picker" hidden>
+                <span class="visually-hidden">Device</span>
+                <select id="device-select"></select>
+              </label>
             </div>
             <p class="track-summary" id="track-summary" role="status" aria-live="polite">Loading track</p>
           </div>

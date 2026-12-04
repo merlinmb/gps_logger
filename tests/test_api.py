@@ -9,13 +9,16 @@ from typing import Any
 from fastapi.testclient import TestClient
 from influxdb_client.rest import ApiException
 
-from app.main import Settings, create_app
+import pytest
+
+from app.main import Settings, _parse_extra_devices, create_app
 
 TEST_USERNAME = "gps-admin"
 TEST_PASSWORD = secrets.token_urlsafe(24)
 TEST_INGEST_TOKEN = secrets.token_hex(32)
 TEST_SESSION_SECRET = secrets.token_hex(32)
 TEST_INFLUX_TOKEN = secrets.token_hex(32)
+TEST_M5_TOKEN = secrets.token_hex(32)
 
 
 class FakeRecord:
@@ -64,6 +67,22 @@ class FakeInflux:
                 datetime(2025, 12, 3, 0, 0, 10, tzinfo=timezone.utc),
             ),
         ]
+        self.wifi_records = [
+            FakeRecord(
+                {
+                    "bssid": "aa:bb:cc:dd:ee:01",
+                    "ssid": "Cafe",
+                    "rssi": -48,
+                    "channel": 6,
+                    "auth": "WPA2_PSK",
+                    "wifi6": True,
+                    "lat": 47.6206,
+                    "lon": -122.3491,
+                },
+                datetime(2025, 12, 3, 0, 0, 5, tzinfo=timezone.utc),
+            ),
+        ]
+        self.queries: list[str] = []
 
     def write_api(self, **_kwargs: Any) -> FakeInflux:
         return self
@@ -78,6 +97,9 @@ class FakeInflux:
         self.writes.extend(kwargs["record"])
 
     def query(self, query: str, **_kwargs: Any) -> list[FakeTable]:
+        self.queries.append(query)
+        if 'r._measurement == "wifi"' in query:
+            return [FakeTable(self.wifi_records)]
         if 'desc: true' in query:
             return [FakeTable(self.records[-1:])]
         return [FakeTable(self.records)]
@@ -99,6 +121,7 @@ def make_client(database_path: Path) -> tuple[TestClient, FakeInflux]:
         device_id="xiao-c6-01",
         database_path=database_path,
         cookie_secure=False,
+        extra_devices=(("m5-plus2-01", TEST_M5_TOKEN),),
     )
     influx = FakeInflux()
     app = create_app(settings, influx)
@@ -120,6 +143,33 @@ def location_record(**overrides: Any) -> dict[str, Any]:
     }
     record.update(overrides)
     return record
+
+
+def wifi_record(**overrides: Any) -> dict[str, Any]:
+    record = {
+        "_type": "wifi",
+        "tid": "M5",
+        "tst": 1_764_777_600,
+        "bssid": "AA:BB:CC:DD:EE:01",
+        "ssid": "Cafe",
+        "rssi": -48,
+        "ch": 6,
+        "auth": "WPA2_PSK",
+        "lat": 47.6206,
+        "lon": -122.3491,
+        "alt": 18.0,
+        "acc": 0.9,
+    }
+    record.update(overrides)
+    return record
+
+
+def jsonl(*records: dict[str, Any]) -> bytes:
+    return ("\n".join(json.dumps(record) for record in records) + "\n").encode()
+
+
+def ingest_headers(token: str = TEST_INGEST_TOKEN) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}", "Content-Type": "application/jsonl"}
 
 
 def sign_in(client: TestClient) -> None:
@@ -261,3 +311,101 @@ def test_unknown_device_is_not_queryable(tmp_path: Path) -> None:
         sign_in(client)
         response = client.get("/api/track?device=other-device")
         assert response.status_code == 404
+
+
+def test_each_device_token_stores_points_under_its_own_device(tmp_path: Path) -> None:
+    client, influx = make_client(tmp_path / "gps.sqlite3")
+    with client:
+        c6 = client.post("/ingest/gps", content=jsonl(location_record()), headers=ingest_headers())
+        m5 = client.post(
+            "/ingest/gps",
+            content=jsonl(location_record(tid="M5")),
+            headers=ingest_headers(TEST_M5_TOKEN),
+        )
+        assert c6.json() == {"accepted": 1, "duplicates": 0}
+        assert m5.json() == {"accepted": 1, "duplicates": 0}
+        assert [point._tags["device"] for point in influx.writes] == ["xiao-c6-01", "m5-plus2-01"]
+
+
+def test_wifi_records_are_stored_as_wifi_points_and_deduplicated(tmp_path: Path) -> None:
+    client, influx = make_client(tmp_path / "gps.sqlite3")
+    body = jsonl(wifi_record(), wifi_record(bssid="aa:bb:cc:dd:ee:02", ssid="", ax=True))
+    headers = ingest_headers(TEST_M5_TOKEN)
+    with client:
+        first = client.post("/ingest/gps", content=body, headers=headers)
+        retry = client.post("/ingest/gps", content=body, headers=headers)
+        assert first.json() == {"accepted": 2, "duplicates": 0}
+        assert retry.json() == {"accepted": 0, "duplicates": 2}
+        assert [point._name for point in influx.writes] == ["wifi", "wifi"]
+        assert influx.writes[0]._fields["bssid"] == "aa:bb:cc:dd:ee:01"
+        assert influx.writes[1]._fields["wifi6"] is True
+        assert influx.writes[0]._time != influx.writes[1]._time
+
+
+def test_wifi_and_gps_records_sharing_a_second_do_not_collide(tmp_path: Path) -> None:
+    client, influx = make_client(tmp_path / "gps.sqlite3")
+    with client:
+        client.post("/ingest/gps", content=jsonl(location_record()), headers=ingest_headers())
+        client.post("/ingest/gps", content=jsonl(wifi_record()), headers=ingest_headers())
+        gps_point, wifi_point = influx.writes
+        assert gps_point._time == wifi_point._time  # different measurements, no overwrite
+
+
+def test_invalid_utf8_ssid_does_not_block_the_batch(tmp_path: Path) -> None:
+    client, influx = make_client(tmp_path / "gps.sqlite3")
+    body = jsonl(wifi_record(ssid="PLACEHOLDER")).replace(b"PLACEHOLDER", b"bad\xff")
+    with client:
+        response = client.post("/ingest/gps", content=body, headers=ingest_headers())
+        assert response.status_code == 200
+        assert influx.writes[0]._fields["ssid"] == "bad\ufffd"
+
+
+@pytest.mark.parametrize(
+    "override",
+    [{"bssid": "not-a-mac"}, {"rssi": 5}, {"rssi": None}, {"ssid": "x" * 33}, {"_type": "beacon"}],
+)
+def test_invalid_wifi_records_reject_the_batch(tmp_path: Path, override: dict[str, Any]) -> None:
+    client, influx = make_client(tmp_path / "gps.sqlite3")
+    with client:
+        response = client.post(
+            "/ingest/gps",
+            content=jsonl(wifi_record(), wifi_record(**override)),
+            headers=ingest_headers(),
+        )
+        assert response.status_code == 400
+        assert influx.writes == []
+
+
+def test_wifi_endpoint_returns_access_points_for_the_selected_device(tmp_path: Path) -> None:
+    client, influx = make_client(tmp_path / "gps.sqlite3")
+    with client:
+        assert client.get("/api/wifi").status_code == 401
+        sign_in(client)
+        response = client.get("/api/wifi?device=m5-plus2-01")
+        assert response.status_code == 200
+        collection = response.json()
+        assert collection["device"] == "m5-plus2-01"
+        feature = collection["features"][0]
+        assert feature["geometry"]["coordinates"] == [-122.3491, 47.6206]
+        assert feature["properties"]["ssid"] == "Cafe"
+        assert 'r.device == "m5-plus2-01"' in influx.queries[-1]
+        assert client.get("/api/wifi?device=other").status_code == 404
+
+
+def test_devices_and_latest_use_the_requested_device(tmp_path: Path) -> None:
+    client, influx = make_client(tmp_path / "gps.sqlite3")
+    with client:
+        sign_in(client)
+        assert client.get("/api/devices").json() == {"devices": ["xiao-c6-01", "m5-plus2-01"]}
+        latest = client.get("/api/latest?device=m5-plus2-01").json()
+        assert latest["device"] == "m5-plus2-01"
+        assert 'r.device == "m5-plus2-01"' in influx.queries[-1]
+        assert client.get("/api/track?device=m5-plus2-01").status_code == 200
+
+
+def test_extra_devices_setting_is_validated() -> None:
+    token = "t" * 32
+    assert _parse_extra_devices(f" m5-plus2-01={token} ,") == (("m5-plus2-01", token),)
+    for value in ["m5", f"bad id={token}", "m5=short"]:
+        with pytest.raises(RuntimeError):
+            _parse_extra_devices(value)

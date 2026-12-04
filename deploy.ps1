@@ -208,6 +208,7 @@ done
         GPS_ADMIN_USERNAME = "gps-admin"
         GPS_ADMIN_PASSWORD = (New-HexSecret)
         GPS_INGEST_TOKEN = (New-HexSecret)
+        GPS_EXTRA_DEVICES = "m5-plus2-01=" + (New-HexSecret)
         GPS_SESSION_SECRET = (New-HexSecret)
         GPS_BIND_ADDRESS = "192.168.1.99"
         INFLUX_ADMIN_USERNAME = "gps-influx-admin"
