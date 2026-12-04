@@ -6,9 +6,9 @@
     <meta name="description" content="A private map and trip history for your GPS logger.">
     <meta name="color-scheme" content="dark">
     <title>GPS Logger · Map</title>
-    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@6.20.0/dist/maplibre-gl.css">
+    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css">
     <link rel="stylesheet" href="/static/main.css">
-    <script defer src="https://unpkg.com/maplibre-gl@6.20.0/dist/maplibre-gl.js"></script>
+    <script defer src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
     <script defer src="/static/app.js"></script>
   </head>
   <body>
@@ -36,13 +36,22 @@
                 <span class="visually-hidden">Device</span>
                 <select id="device-select"></select>
               </label>
+              <label class="device-picker">
+                <span class="visually-hidden">Heatmap</span>
+                <select id="heatmap-select">
+                  <option value="off">No heatmap</option>
+                  <option value="gps">GPS density</option>
+                  <option value="ap">AP density</option>
+                  <option value="signal">AP signal strength</option>
+                </select>
+              </label>
             </div>
             <p class="track-summary" id="track-summary" role="status" aria-live="polite">Loading track</p>
           </div>
 
           <div class="map-wrap">
             <div id="map" role="application" aria-label="GPS location map"></div>
-            <div class="map-message" id="map-message" role="status">
+            <div class="map-message" id="map-message" role="status" hidden>
               <h1>Waiting for the first fix</h1>
               <p>The map will centre on your logger when it sends a location.</p>
             </div>
@@ -52,42 +61,16 @@
           </div>
         </section>
 
-        <aside class="details-panel" aria-label="Latest GPS fix">
+        <aside class="details-panel" aria-label="Latest GPS fixes">
           <div class="panel-heading">
-            <h1>Latest fix</h1>
-            <p class="device-name" id="device-name">GPS device</p>
+            <h1>Latest fixes</h1>
           </div>
           <div class="fix-state" id="fix-state" role="status" aria-live="polite">
             <span class="skeleton-line"></span>
             <span class="skeleton-line skeleton-line--short"></span>
             <span class="skeleton-line"></span>
           </div>
-          <dl class="fix-data" id="fix-data" hidden>
-            <div class="fix-data__position">
-              <dt>Position</dt>
-              <dd id="fix-position"></dd>
-            </div>
-            <div>
-              <dt>Altitude</dt>
-              <dd id="fix-altitude"></dd>
-            </div>
-            <div>
-              <dt>Speed</dt>
-              <dd id="fix-speed"></dd>
-            </div>
-            <div>
-              <dt>HDOP</dt>
-              <dd id="fix-hdop"></dd>
-            </div>
-            <div>
-              <dt>Satellites</dt>
-              <dd id="fix-satellites"></dd>
-            </div>
-            <div class="fix-data__time">
-              <dt>Recorded</dt>
-              <dd id="fix-time"></dd>
-            </div>
-          </dl>
+          <div id="device-fixes"></div>
           <details class="history-list" id="history-list" hidden>
             <summary id="history-list-summary">Fixes in this period</summary>
             <ol id="history-fixes"></ol>

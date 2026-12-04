@@ -121,16 +121,21 @@ to the firmware.
 
 ## Browser and API
 
-- `GET /api/devices` lists the configured device IDs; the first is the
-  default for the endpoints below, which all accept `?device=<id>`.
-- `GET /api/latest` returns the latest fix for a device.
+- `GET /api/devices` lists the configured device IDs. The endpoints below
+  cover every device unless `?device=<id>` selects one; each feature and fix
+  carries its `device`.
+- `GET /api/latest` returns the newest fix overall (`device`, `fix`) and the
+  latest fix of each device (`devices`).
 - `GET /api/track?from=<ISO-time>&to=<ISO-time>` returns a GeoJSON
-  `FeatureCollection` for the requested interval, ordered by time. Point
-  coordinates are `[longitude, latitude]`.
+  `FeatureCollection` for the requested interval, ordered by time, with one
+  route line per device. Point coordinates are `[longitude, latitude]`.
 - `GET /api/wifi?from=<ISO-time>&to=<ISO-time>` returns one GeoJSON point per
   access point (BSSID) seen in the interval, placed at its strongest-signal
   sighting. The map shows these as a layer that the Access points button
-  toggles.
+  toggles, with network names from zoom level 15.
+- The map colours each device's track separately, opens on Newbury until
+  fixes arrive, and offers GPS density, AP density and AP signal strength
+  heatmaps.
 - The read endpoints require a signed, HTTP-only, secure, same-site session
   cookie created by a valid username and password login.
 - Failed login attempts are rate-limited per client address. GPS reads are

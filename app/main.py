@@ -521,12 +521,18 @@ def _flux_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=True)
 
 
-def _flux_base(settings: Settings, device_id: str) -> str:
+def _device_filter(device_ids: list[str]) -> str:
+    if len(device_ids) == 1:
+        return f"r.device == {_flux_string(device_ids[0])}"
+    return f"contains(value: r.device, set: [{', '.join(map(_flux_string, device_ids))}])"
+
+
+def _flux_base(settings: Settings, device_ids: list[str]) -> str:
     return (
         f'from(bucket: {_flux_string(settings.influx_bucket)})\n'
         '|> range(start: 0)\n'
         '|> filter(fn: (r) => r._measurement == "gps" and '
-        f'r.device == {_flux_string(device_id)})\n'
+        f'{_device_filter(device_ids)})\n'
         '|> filter(fn: (r) => r._field == "lat" or r._field == "lon" or '
         'r._field == "alt_m" or r._field == "hdop" or r._field == "speed_kmh" or '
         'r._field == "satellites" or r._field == "device_tst_s" or r._field == "device_ts")\n'
@@ -547,6 +553,7 @@ def _fix_from_record(record: Any) -> dict[str, Any]:
     values = record.values
     return {
         "time": _record_time(record),
+        "device": values.get("device"),
         "lat": values.get("lat"),
         "lon": values.get("lon"),
         "alt_m": values.get("alt_m"),
@@ -562,6 +569,7 @@ def _access_point_from_record(record: Any) -> dict[str, Any]:
     values = record.values
     return {
         "time": _record_time(record),
+        "device": values.get("device"),
         "bssid": values.get("bssid"),
         "ssid": values.get("ssid"),
         "rssi": values.get("rssi"),
@@ -648,12 +656,13 @@ def _device_for_token(settings: Settings, authorization: str) -> str | None:
     return matched
 
 
-def _resolve_device(settings: Settings, device: str | None) -> str:
+def _resolve_devices(settings: Settings, device: str | None) -> list[str]:
+    """No device means every configured device."""
     if device is None:
-        return settings.device_id
+        return settings.device_ids
     if device not in settings.device_ids:
         raise HTTPException(status_code=404, detail="GPS device was not found")
-    return device
+    return [device]
 
 
 def _time_range(from_time: str | None, to_time: str | None) -> tuple[str, str]:
@@ -829,13 +838,24 @@ def create_app(
         active_settings: Settings = request.app.state.settings
         if not _valid_session(active_settings, request.cookies.get(SESSION_COOKIE)):
             raise HTTPException(status_code=401, detail="Sign in to view GPS data")
-        device_id = _resolve_device(active_settings, device)
+        device_ids = _resolve_devices(active_settings, device)
+        # Influx keeps one table per series, so this yields the newest fix of each.
         query = (
-            _flux_base(active_settings, device_id)
+            _flux_base(active_settings, device_ids)
             + '\n|> sort(columns: ["_time"], desc: true)\n|> limit(n: 1)'
         )
-        fixes = await _query_fixes(request, query)
-        return {"device": device_id, "fix": fixes[0] if fixes else None}
+        newest: dict[str, dict[str, Any]] = {}
+        for fix in await _query_fixes(request, query):
+            fix["device"] = fix["device"] or device_ids[0]
+            current = newest.get(fix["device"])
+            if current is None or fix["time"] > current["time"]:
+                newest[fix["device"]] = fix
+        overall = max(newest.values(), key=lambda fix: fix["time"], default=None)
+        return {
+            "device": overall["device"] if overall else device_ids[0],
+            "fix": overall,
+            "devices": [{"device": device_id, "fix": newest.get(device_id)} for device_id in device_ids],
+        }
 
     @application.get("/api/track")
     async def track(
@@ -847,18 +867,19 @@ def create_app(
         active_settings: Settings = request.app.state.settings
         if not _valid_session(active_settings, request.cookies.get(SESSION_COOKIE)):
             raise HTTPException(status_code=401, detail="Sign in to view GPS data")
-        device_id = _resolve_device(active_settings, device)
+        device_ids = _resolve_devices(active_settings, device)
         start_text, stop_text = _time_range(from_time, to_time)
         query = (
             f'from(bucket: {_flux_string(active_settings.influx_bucket)})\n'
             f'|> range(start: time(v: {_flux_string(start_text)}), '
             f'stop: time(v: {_flux_string(stop_text)}))\n'
             '|> filter(fn: (r) => r._measurement == "gps" and '
-            f'r.device == {_flux_string(device_id)})\n'
+            f'{_device_filter(device_ids)})\n'
             '|> filter(fn: (r) => r._field == "lat" or r._field == "lon" or '
             'r._field == "alt_m" or r._field == "hdop" or r._field == "speed_kmh" or '
             'r._field == "satellites" or r._field == "device_tst_s" or r._field == "device_ts")\n'
             '|> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")\n'
+            '|> group()\n'
             '|> sort(columns: ["_time"], desc: false)\n'
             f"|> limit(n: {MAX_TRACK_RECORDS + 1})"
         )
@@ -869,32 +890,38 @@ def create_app(
                 detail="This range contains too many fixes. Choose a shorter period.",
             )
 
+        by_device: dict[str, list[dict[str, Any]]] = {}
+        for fix in fixes:
+            fix["device"] = fix["device"] or device_ids[0]
+            by_device.setdefault(fix["device"], []).append(fix)
+
         features: list[dict[str, Any]] = []
-        coordinates = [[fix["lon"], fix["lat"]] for fix in fixes]
-        if len(coordinates) > 1:
-            features.append(
-                {
-                    "type": "Feature",
-                    "geometry": {"type": "LineString", "coordinates": coordinates},
-                    "properties": {"kind": "route"},
-                }
-            )
-        for index, fix in enumerate(fixes):
-            properties = dict(fix)
-            properties.update({"kind": "fix", "latest": index == len(fixes) - 1})
-            features.append(
-                {
-                    "type": "Feature",
-                    "geometry": {
-                        "type": "Point",
-                        "coordinates": [fix["lon"], fix["lat"]],
-                    },
-                    "properties": properties,
-                }
-            )
+        for device_id, device_fixes in by_device.items():
+            coordinates = [[fix["lon"], fix["lat"]] for fix in device_fixes]
+            if len(coordinates) > 1:
+                features.append(
+                    {
+                        "type": "Feature",
+                        "geometry": {"type": "LineString", "coordinates": coordinates},
+                        "properties": {"kind": "route", "device": device_id},
+                    }
+                )
+            for index, fix in enumerate(device_fixes):
+                properties = dict(fix)
+                properties.update({"kind": "fix", "latest": index == len(device_fixes) - 1})
+                features.append(
+                    {
+                        "type": "Feature",
+                        "geometry": {
+                            "type": "Point",
+                            "coordinates": [fix["lon"], fix["lat"]],
+                        },
+                        "properties": properties,
+                    }
+                )
         return {
             "type": "FeatureCollection",
-            "device": device_id,
+            "devices": device_ids,
             "features": features,
         }
 
@@ -908,7 +935,7 @@ def create_app(
         active_settings: Settings = request.app.state.settings
         if not _valid_session(active_settings, request.cookies.get(SESSION_COOKIE)):
             raise HTTPException(status_code=401, detail="Sign in to view GPS data")
-        device_id = _resolve_device(active_settings, device)
+        device_ids = _resolve_devices(active_settings, device)
         start_text, stop_text = _time_range(from_time, to_time)
         # One feature per BSSID, placed at its strongest-signal observation,
         # which is the best single estimate of where the access point is.
@@ -917,7 +944,7 @@ def create_app(
             f'|> range(start: time(v: {_flux_string(start_text)}), '
             f'stop: time(v: {_flux_string(stop_text)}))\n'
             '|> filter(fn: (r) => r._measurement == "wifi" and '
-            f'r.device == {_flux_string(device_id)})\n'
+            f'{_device_filter(device_ids)})\n'
             '|> filter(fn: (r) => r._field == "bssid" or r._field == "ssid" or '
             'r._field == "rssi" or r._field == "channel" or r._field == "auth" or '
             'r._field == "wifi6" or r._field == "lat" or r._field == "lon")\n'
@@ -942,7 +969,7 @@ def create_app(
             for ap in access_points
             if ap["lat"] is not None and ap["lon"] is not None
         ]
-        return {"type": "FeatureCollection", "device": device_id, "features": features}
+        return {"type": "FeatureCollection", "devices": device_ids, "features": features}
 
     @application.post("/ingest/gps")
     async def ingest_gps(request: Request) -> JSONResponse:

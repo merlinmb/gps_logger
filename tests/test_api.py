@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import re
 import secrets
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,7 @@ class FakeInflux:
         self.records = [
             FakeRecord(
                 {
+                    "device": "xiao-c6-01",
                     "lat": 47.6205,
                     "lon": -122.3493,
                     "alt_m": 18.2,
@@ -55,6 +57,7 @@ class FakeInflux:
             ),
             FakeRecord(
                 {
+                    "device": "xiao-c6-01",
                     "lat": 47.6208,
                     "lon": -122.349,
                     "alt_m": 18.5,
@@ -100,9 +103,13 @@ class FakeInflux:
         self.queries.append(query)
         if 'r._measurement == "wifi"' in query:
             return [FakeTable(self.wifi_records)]
+        records = self.records
+        match = re.search(r'r\.device == "([^"]+)"', query)
+        if match:
+            records = [r for r in records if r.values.get("device", match[1]) == match[1]]
         if 'desc: true' in query:
-            return [FakeTable(self.records[-1:])]
-        return [FakeTable(self.records)]
+            return [FakeTable(records[-1:])]
+        return [FakeTable(records)]
 
     def close(self) -> None:
         pass
@@ -384,7 +391,7 @@ def test_wifi_endpoint_returns_access_points_for_the_selected_device(tmp_path: P
         response = client.get("/api/wifi?device=m5-plus2-01")
         assert response.status_code == 200
         collection = response.json()
-        assert collection["device"] == "m5-plus2-01"
+        assert collection["devices"] == ["m5-plus2-01"]
         feature = collection["features"][0]
         assert feature["geometry"]["coordinates"] == [-122.3491, 47.6206]
         assert feature["properties"]["ssid"] == "Cafe"
@@ -409,3 +416,46 @@ def test_extra_devices_setting_is_validated() -> None:
     for value in ["m5", f"bad id={token}", "m5=short"]:
         with pytest.raises(RuntimeError):
             _parse_extra_devices(value)
+
+
+def test_read_api_without_device_covers_every_device(tmp_path: Path) -> None:
+    client, influx = make_client(tmp_path / "gps.sqlite3")
+    influx.records.append(
+        FakeRecord(
+            {
+                "device": "m5-plus2-01",
+                "lat": 51.4014,
+                "lon": -1.3233,
+                "alt_m": 90.0,
+                "hdop": 1.2,
+                "speed_kmh": 0.0,
+                "satellites": 7,
+                "device_tst_s": 1_764_777_620.0,
+                "device_ts": None,
+            },
+            datetime(2025, 12, 3, 0, 0, 20, tzinfo=timezone.utc),
+        )
+    )
+    with client:
+        sign_in(client)
+        track = client.get("/api/track").json()
+        assert track["devices"] == ["xiao-c6-01", "m5-plus2-01"]
+        assert 'contains(value: r.device, set: ["xiao-c6-01", "m5-plus2-01"])' in influx.queries[-1]
+        routes = [f for f in track["features"] if f["geometry"]["type"] == "LineString"]
+        assert [route["properties"]["device"] for route in routes] == ["xiao-c6-01"]
+        latest_points = {
+            f["properties"]["device"]: f["geometry"]["coordinates"]
+            for f in track["features"]
+            if f["geometry"]["type"] == "Point" and f["properties"]["latest"]
+        }
+        assert latest_points == {"xiao-c6-01": [-122.349, 47.6208], "m5-plus2-01": [-1.3233, 51.4014]}
+
+        influx.query = lambda query, **_kwargs: [  # type: ignore[method-assign]
+            FakeTable(influx.records[1:2]),
+            FakeTable(influx.records[2:3]),
+        ]
+        latest = client.get("/api/latest").json()
+        assert latest["device"] == "m5-plus2-01"
+        assert [entry["device"] for entry in latest["devices"]] == ["xiao-c6-01", "m5-plus2-01"]
+        assert latest["devices"][0]["fix"]["lat"] == 47.6208
+        assert latest["devices"][1]["fix"]["lat"] == 51.4014

@@ -5,11 +5,12 @@ const rangeButtons = [...document.querySelectorAll("[data-range]")];
 const apToggle = document.querySelector("#ap-toggle");
 const devicePicker = document.querySelector("#device-picker");
 const deviceSelect = document.querySelector("#device-select");
+const heatmapSelect = document.querySelector("#heatmap-select");
+const deviceFixes = document.querySelector("#device-fixes");
 const refreshButton = document.querySelector("#refresh-button");
 const logoutButton = document.querySelector("#logout-button");
 const trackSummary = document.querySelector("#track-summary");
 const fixState = document.querySelector("#fix-state");
-const fixData = document.querySelector("#fix-data");
 const historyList = document.querySelector("#history-list");
 const historyFixes = document.querySelector("#history-fixes");
 const historyListSummary = document.querySelector("#history-list-summary");
@@ -19,8 +20,14 @@ const checkedAt = document.querySelector("#checked-at");
 const maplibreStatus = document.querySelector("#maplibre-status");
 let selectedRange = new URLSearchParams(location.search).get("range");
 if (!Object.hasOwn(rangeDurations, selectedRange)) selectedRange = "24h";
+// null means every device.
 let selectedDevice = new URLSearchParams(location.search).get("device");
+let deviceIds = [];
 let showAccessPoints = true;
+let heatmapMode = "off";
+const heatmapLayers = { gps: "heat-gps", ap: "heat-ap", signal: "heat-signal" };
+// Newbury, UK: shown until the first fixes arrive.
+const defaultCenter = [-1.3233, 51.4014];
 
 let map;
 let mapReady = false;
@@ -66,9 +73,10 @@ function setSelectedRange(range, updateHistory = true) {
 }
 
 function setSelectedDevice(device) {
-  selectedDevice = device;
+  selectedDevice = device || null;
   const url = new URL(location.href);
-  url.searchParams.set("device", device);
+  if (selectedDevice) url.searchParams.set("device", selectedDevice);
+  else url.searchParams.delete("device");
   history.replaceState(history.state, "", url);
   fittedRoute = false;
   loadGpsData(true);
@@ -77,8 +85,12 @@ function setSelectedDevice(device) {
 async function loadDevices() {
   try {
     const { devices } = await requestJson("/api/devices");
-    if (!devices.includes(selectedDevice)) selectedDevice = devices[0];
-    deviceSelect.replaceChildren(...devices.map((device) => new Option(device, device, false, device === selectedDevice)));
+    deviceIds = devices;
+    if (!devices.includes(selectedDevice)) selectedDevice = null;
+    deviceSelect.replaceChildren(
+      new Option("All devices", "", false, selectedDevice === null),
+      ...devices.map((device) => new Option(device, device, false, device === selectedDevice)),
+    );
     devicePicker.hidden = devices.length < 2;
   } catch {
     selectedDevice = null;
@@ -88,7 +100,28 @@ async function loadDevices() {
 function setAccessPointVisibility(visible) {
   showAccessPoints = visible;
   apToggle.setAttribute("aria-pressed", String(visible));
-  if (mapReady) map.setLayoutProperty("wifi-aps", "visibility", visible ? "visible" : "none");
+  if (!mapReady) return;
+  for (const layer of ["wifi-aps", "wifi-ap-labels"]) {
+    map.setLayoutProperty(layer, "visibility", visible ? "visible" : "none");
+  }
+}
+
+function setHeatmap(mode) {
+  heatmapMode = Object.hasOwn(heatmapLayers, mode) ? mode : "off";
+  if (!mapReady) return;
+  for (const [key, layer] of Object.entries(heatmapLayers)) {
+    map.setLayoutProperty(layer, "visibility", key === heatmapMode ? "visible" : "none");
+  }
+}
+
+function deviceColor(device) {
+  const colors = [colorAsRgb("--color-accent"), colorAsRgb("--color-accent-2"), "rgb(214, 112, 196)", "rgb(72, 196, 196)"];
+  return colors[Math.max(0, deviceIds.indexOf(device)) % colors.length];
+}
+
+function deviceColorExpression() {
+  if (!deviceIds.length) return deviceColor(null);
+  return ["match", ["get", "device"], ...deviceIds.flatMap((device) => [device, deviceColor(device)]), deviceColor(null)];
 }
 
 function formatNumber(value, digits = 1) {
@@ -101,22 +134,62 @@ function formatTimestamp(value) {
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
 }
 
-function setFix(fix) {
-  if (!fix) {
-    fixData.hidden = true;
-    fixState.hidden = false;
+function setLatestFixes(entries) {
+  deviceFixes.replaceChildren();
+  fixState.hidden = entries.some((entry) => entry.fix);
+  if (!fixState.hidden) {
     fixState.className = "fix-state fix-state--empty";
     fixState.textContent = "No GPS fix has reached the server yet.";
-    return;
   }
-  fixState.hidden = true;
-  fixData.hidden = false;
-  document.querySelector("#fix-position").textContent = `${Number(fix.lat).toFixed(6)}, ${Number(fix.lon).toFixed(6)}`;
-  document.querySelector("#fix-altitude").textContent = `${formatNumber(fix.alt_m)} m`;
-  document.querySelector("#fix-speed").textContent = `${formatNumber(fix.speed_kmh)} km/h`;
-  document.querySelector("#fix-hdop").textContent = formatNumber(fix.hdop, 2);
-  document.querySelector("#fix-satellites").textContent = String(fix.satellites);
-  document.querySelector("#fix-time").textContent = formatTimestamp(fix.time);
+  for (const { device, fix } of entries) {
+    const card = document.createElement("section");
+    card.className = "device-fix";
+    const heading = document.createElement("h2");
+    heading.className = "device-fix__name";
+    const swatch = document.createElement("span");
+    swatch.className = "device-swatch";
+    swatch.setAttribute("aria-hidden", "true");
+    swatch.style.background = deviceColor(device);
+    heading.append(swatch, device);
+    card.append(heading);
+    if (!fix) {
+      const empty = document.createElement("p");
+      empty.className = "device-fix__empty";
+      empty.textContent = "No fix has reached the server yet.";
+      card.append(empty);
+      deviceFixes.append(card);
+      continue;
+    }
+    const list = document.createElement("dl");
+    list.className = "fix-data";
+    const rows = [
+      ["fix-data__position", "Position", `${Number(fix.lat).toFixed(6)}, ${Number(fix.lon).toFixed(6)}`],
+      ["", "Altitude", `${formatNumber(fix.alt_m)} m`],
+      ["", "Speed", `${formatNumber(fix.speed_kmh)} km/h`],
+      ["", "HDOP", formatNumber(fix.hdop, 2)],
+      ["", "Satellites", String(fix.satellites)],
+      ["fix-data__time", "Recorded", formatTimestamp(fix.time)],
+    ];
+    for (const [className, label, value] of rows) {
+      const row = document.createElement("div");
+      if (className) row.className = className;
+      const term = document.createElement("dt");
+      const detail = document.createElement("dd");
+      term.textContent = label;
+      detail.textContent = value;
+      row.append(term, detail);
+      list.append(row);
+    }
+    const show = document.createElement("button");
+    show.type = "button";
+    show.className = "button button--quiet device-fix__show";
+    show.textContent = "Show on map";
+    show.addEventListener("click", () => {
+      if (mapReady) map.jumpTo({ center: [fix.lon, fix.lat], zoom: Math.max(map.getZoom(), 15) });
+    });
+    card.append(list, show);
+    deviceFixes.append(card);
+  }
 }
 
 function setHistory(features) {
@@ -132,7 +205,9 @@ function setHistory(features) {
     const coordinates = feature.geometry.coordinates;
     button.type = "button";
     button.className = "history-fix";
-    time.textContent = formatTimestamp(feature.properties.time);
+    time.textContent = selectedDevice
+      ? formatTimestamp(feature.properties.time)
+      : `${formatTimestamp(feature.properties.time)} · ${feature.properties.device}`;
     position.textContent = `${Number(coordinates[1]).toFixed(5)}, ${Number(coordinates[0]).toFixed(5)}`;
     button.append(time, position);
     button.addEventListener("click", () => {
@@ -155,7 +230,9 @@ function popupContent(properties) {
   time.textContent = formatTimestamp(properties.time);
   const position = document.createElement("span");
   position.textContent = `${Number(properties.lat ?? 0).toFixed(6)}, ${Number(properties.lon ?? 0).toFixed(6)}`;
-  content.append(time, position);
+  const device = document.createElement("span");
+  device.textContent = properties.device || "";
+  content.append(time, position, device);
   return content;
 }
 
@@ -170,6 +247,7 @@ function accessPointPopupContent(properties) {
     `${properties.rssi} dBm · channel ${properties.channel}${properties.wifi6 ? " · Wi-Fi 6" : ""}`,
     properties.auth,
     `Strongest ${formatTimestamp(properties.time)}`,
+    properties.device ? `Seen by ${properties.device}` : "",
   ];
   for (const text of details) {
     if (!text) continue;
@@ -248,8 +326,7 @@ async function loadGpsData(fitRoute = false) {
       requestJson(`/api/wifi?${query.toString()}`).catch((error) => ({ error })),
     ]);
 
-    document.querySelector("#device-name").textContent = latest.device;
-    setFix(latest.fix);
+    setLatestFixes(latest.devices || [{ device: latest.device, fix: latest.fix }]);
     showMapMessage(Boolean(latest.fix));
     const points = track.features.filter((feature) => feature.geometry.type === "Point");
     setHistory(track.features);
@@ -290,8 +367,8 @@ function initializeMap() {
   map = new maplibregl.Map({
     container: "map",
     style: "https://tiles.openfreemap.org/styles/dark",
-    center: [0, 0],
-    zoom: 1.2,
+    center: defaultCenter,
+    zoom: 11,
     attributionControl: true,
     cooperativeGestures: true,
   });
@@ -301,20 +378,50 @@ function initializeMap() {
       type: "geojson",
       data: { type: "FeatureCollection", features: [] },
     });
+    map.addSource("wifi-aps", {
+      type: "geojson",
+      data: { type: "FeatureCollection", features: [] },
+    });
+    const heatmapPaint = (weight) => ({
+      "heatmap-weight": weight,
+      "heatmap-radius": ["interpolate", ["linear"], ["zoom"], 8, 14, 13, 28, 16, 48],
+      "heatmap-intensity": ["interpolate", ["linear"], ["zoom"], 8, 1, 16, 2.5],
+      "heatmap-opacity": 0.8,
+      "heatmap-color": [
+        "interpolate", ["linear"], ["heatmap-density"],
+        0, "rgba(0, 0, 0, 0)",
+        0.1, colorAsRgb("--color-accent").replace("rgb(", "rgba(").replace(")", ", 0.5)"),
+        0.3, colorAsRgb("--color-accent"),
+        0.6, colorAsRgb("--color-accent-2"),
+        1, "rgb(255, 244, 222)",
+      ],
+    });
+    const heatmapSources = {
+      gps: ["gps-track", 1],
+      ap: ["wifi-aps", 1],
+      // Stronger signals (closer to the access point) weigh more.
+      signal: ["wifi-aps", ["interpolate", ["linear"], ["coalesce", ["get", "rssi"], -100], -95, 0, -40, 1]],
+    };
+    for (const [key, [source, weight]] of Object.entries(heatmapSources)) {
+      map.addLayer({
+        id: heatmapLayers[key],
+        type: "heatmap",
+        source,
+        filter: ["==", ["geometry-type"], "Point"],
+        layout: { visibility: key === heatmapMode ? "visible" : "none" },
+        paint: heatmapPaint(weight),
+      });
+    }
     map.addLayer({
       id: "gps-route",
       type: "line",
       source: "gps-track",
       filter: ["==", ["geometry-type"], "LineString"],
       paint: {
-        "line-color": colorAsRgb("--color-accent"),
+        "line-color": deviceColorExpression(),
         "line-width": 4,
         "line-opacity": 0.9,
       },
-    });
-    map.addSource("wifi-aps", {
-      type: "geojson",
-      data: { type: "FeatureCollection", features: [] },
     });
     map.addLayer({
       id: "wifi-aps",
@@ -330,19 +437,39 @@ function initializeMap() {
       },
     });
     map.addLayer({
+      id: "wifi-ap-labels",
+      type: "symbol",
+      source: "wifi-aps",
+      minzoom: 15,
+      layout: {
+        visibility: showAccessPoints ? "visible" : "none",
+        "text-field": ["case", ["==", ["coalesce", ["get", "ssid"], ""], ""], "(hidden)", ["get", "ssid"]],
+        "text-font": ["Noto Sans Regular"],
+        "text-size": 11,
+        "text-offset": [0, 0.9],
+        "text-anchor": "top",
+        "text-optional": true,
+      },
+      paint: {
+        "text-color": colorAsRgb("--color-ink"),
+        "text-halo-color": colorAsRgb("--color-paper"),
+        "text-halo-width": 1.5,
+      },
+    });
+    map.addLayer({
       id: "gps-fixes",
       type: "circle",
       source: "gps-track",
       filter: ["==", ["geometry-type"], "Point"],
       paint: {
         "circle-radius": ["case", ["boolean", ["get", "latest"], false], 7, 4],
-        "circle-color": [
+        "circle-color": deviceColorExpression(),
+        "circle-stroke-color": [
           "case",
           ["boolean", ["get", "latest"], false],
-          colorAsRgb("--color-accent-2"),
-          colorAsRgb("--color-accent"),
+          colorAsRgb("--color-ink"),
+          colorAsRgb("--color-paper"),
         ],
-        "circle-stroke-color": colorAsRgb("--color-paper"),
         "circle-stroke-width": 2,
       },
     });
@@ -384,6 +511,7 @@ rangeButtons.forEach((button) => {
 refreshButton.addEventListener("click", () => loadGpsData(false));
 apToggle.addEventListener("click", () => setAccessPointVisibility(!showAccessPoints));
 deviceSelect.addEventListener("change", () => setSelectedDevice(deviceSelect.value));
+heatmapSelect.addEventListener("change", () => setHeatmap(heatmapSelect.value));
 logoutButton.addEventListener("click", async () => {
   logoutButton.disabled = true;
   try {
