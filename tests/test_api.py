@@ -459,3 +459,13 @@ def test_read_api_without_device_covers_every_device(tmp_path: Path) -> None:
         assert [entry["device"] for entry in latest["devices"]] == ["xiao-c6-01", "m5-plus2-01"]
         assert latest["devices"][0]["fix"]["lat"] == 47.6208
         assert latest["devices"][1]["fix"]["lat"] == 51.4014
+
+
+def test_static_assets_must_be_revalidated(tmp_path: Path) -> None:
+    client, _influx = make_client(tmp_path / "gps.sqlite3")
+    with client:
+        first = client.get("/static/app.js")
+        assert first.status_code == 200
+        assert first.headers["cache-control"] == "no-cache"
+        again = client.get("/static/app.js", headers={"if-none-match": first.headers["etag"]})
+        assert again.status_code == 304

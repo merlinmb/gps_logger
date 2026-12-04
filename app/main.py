@@ -718,6 +718,10 @@ def create_app(
     @application.middleware("http")
     async def security_headers(request: Request, call_next: Any) -> Response:
         response = await call_next(request)
+        if request.url.path.startswith("/static/"):
+            # Revalidate (cheap 304s via ETag) so a CDN or browser never pairs
+            # a fresh page with a stale script or stylesheet after a deploy.
+            response.headers.setdefault("Cache-Control", "no-cache")
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -732,7 +736,7 @@ def create_app(
             "script-src 'self' https://unpkg.com; "
             "style-src 'self' 'unsafe-inline' https://unpkg.com; "
             "img-src 'self' data: blob: https://*.openfreemap.org; "
-            "connect-src 'self' https://tiles.openfreemap.org https://*.openfreemap.org; "
+            "connect-src 'self' https://unpkg.com https://tiles.openfreemap.org https://*.openfreemap.org; "
             "font-src 'self' data: https://*.openfreemap.org; worker-src 'self' blob:",
         )
         if request.url.scheme == "https":
