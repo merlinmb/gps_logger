@@ -13,7 +13,14 @@ const trackSummary = document.querySelector("#track-summary");
 const fixState = document.querySelector("#fix-state");
 const historyList = document.querySelector("#history-list");
 const historyFixes = document.querySelector("#history-fixes");
-const historyListSummary = document.querySelector("#history-list-summary");
+const historyCount = document.querySelector("#history-count");
+const timeline = document.querySelector("#timeline");
+const timelineBars = document.querySelector("#timeline-bars");
+const timelineScale = document.querySelector("#timeline-scale");
+const timelineStart = document.querySelector("#timeline-start");
+const timelineEnd = document.querySelector("#timeline-end");
+const timelineAll = document.querySelector("#timeline-all");
+const timelineBuckets = 48;
 const mapMessage = document.querySelector("#map-message");
 const mapError = document.querySelector("#map-error");
 const checkedAt = document.querySelector("#checked-at");
@@ -33,6 +40,7 @@ let map;
 let mapReady = false;
 let fittedRoute = false;
 let requestInFlight = false;
+let trackPoints = [];
 
 function colorAsRgb(tokenName) {
   const token = getComputedStyle(document.documentElement).getPropertyValue(tokenName).trim();
@@ -196,7 +204,7 @@ function setHistory(features) {
   const points = features.filter((feature) => feature.geometry.type === "Point");
   historyFixes.replaceChildren();
   historyList.hidden = points.length === 0;
-  historyListSummary.textContent = `${points.length} ${points.length === 1 ? "fix" : "fixes"} in this period`;
+  historyCount.textContent = points.length > 10 ? `Latest 10 of ${points.length}` : `${points.length} in this period`;
   for (const feature of points.slice(-10).reverse()) {
     const item = document.createElement("li");
     const button = document.createElement("button");
@@ -258,11 +266,63 @@ function accessPointPopupContent(properties) {
   return content;
 }
 
+function fitToPoints(features, duration = 0) {
+  const bounds = new maplibregl.LngLatBounds();
+  for (const feature of features) bounds.extend(feature.geometry.coordinates);
+  if (bounds.isEmpty()) return;
+  if (features.length === 1) {
+    map.jumpTo({ center: features[0].geometry.coordinates, zoom: 14 });
+  } else {
+    map.fitBounds(bounds, { padding: 64, maxZoom: 14, duration });
+  }
+}
+
+function setTimeline(points, start, stop) {
+  timelineBars.replaceChildren();
+  timeline.hidden = points.length === 0;
+  if (!points.length) return;
+  const bucketMs = (stop - start) / timelineBuckets;
+  const buckets = Array.from({ length: timelineBuckets }, () => []);
+  for (const feature of points) {
+    const index = Math.floor((new Date(feature.properties.time) - start) / bucketMs);
+    buckets[Math.min(timelineBuckets - 1, Math.max(0, index))].push(feature);
+  }
+  const busiest = Math.max(...buckets.map((bucket) => bucket.length));
+  buckets.forEach((bucket, index) => {
+    const bar = document.createElement("button");
+    const fill = document.createElement("span");
+    const bucketStart = new Date(start.getTime() + index * bucketMs);
+    bar.type = "button";
+    bar.className = "timeline__bar";
+    bar.disabled = bucket.length === 0;
+    bar.title = `${formatTimestamp(bucketStart)} · ${bucket.length} ${bucket.length === 1 ? "fix" : "fixes"}`;
+    bar.setAttribute("aria-label", bar.title);
+    fill.style.height = bucket.length ? `max(2px, ${(bucket.length / busiest) * 100}%)` : "0";
+    bar.append(fill);
+    bar.addEventListener("click", () => {
+      if (mapReady) fitToPoints(bucket, 400);
+    });
+    timelineBars.append(bar);
+  });
+  const minutes = bucketMs / 60000;
+  timelineScale.textContent = minutes >= 120
+    ? `Each bar ${formatNumber(minutes / 60)} h`
+    : `Each bar ${formatNumber(minutes, 0)} min`;
+  timelineStart.textContent = formatAxisTime(start);
+  timelineEnd.textContent = formatAxisTime(stop);
+}
+
+function formatAxisTime(date) {
+  const options = selectedRange === "24h" ? { timeStyle: "short" } : { dateStyle: "medium" };
+  return new Intl.DateTimeFormat(undefined, options).format(date);
+}
+
 function mapDataReady(collection, accessPoints, shouldFit) {
   if (!mapReady) return;
   map.getSource("gps-track").setData(collection);
   map.getSource("wifi-aps").setData(accessPoints || { type: "FeatureCollection", features: [] });
   const pointFeatures = collection.features.filter((feature) => feature.geometry.type === "Point");
+  trackPoints = pointFeatures;
   mapMessage.hidden = true;
   mapError.hidden = true;
   if (!pointFeatures.length) {
@@ -272,14 +332,7 @@ function mapDataReady(collection, accessPoints, shouldFit) {
     return;
   }
   if (shouldFit || !fittedRoute) {
-    const bounds = new maplibregl.LngLatBounds();
-    for (const feature of pointFeatures) bounds.extend(feature.geometry.coordinates);
-    if (bounds.isEmpty()) return;
-    if (pointFeatures.length === 1) {
-      map.jumpTo({ center: pointFeatures[0].geometry.coordinates, zoom: 14 });
-    } else {
-      map.fitBounds(bounds, { padding: 64, maxZoom: 14, duration: 0 });
-    }
+    fitToPoints(pointFeatures);
     fittedRoute = true;
   }
 }
@@ -330,14 +383,15 @@ async function loadGpsData(fitRoute = false) {
     showMapMessage(Boolean(latest.fix));
     const points = track.features.filter((feature) => feature.geometry.type === "Point");
     setHistory(track.features);
+    setTimeline(points, start, stop);
     const fixText = points.length
       ? `${points.length} ${points.length === 1 ? "fix" : "fixes"}`
       : "No fixes";
     const apCount = accessPoints.error ? 0 : accessPoints.features.length;
     const apText = accessPoints.error
-      ? "access points unavailable"
+      ? `access points unavailable: ${accessPoints.error.message}`
       : `${apCount} ${apCount === 1 ? "access point" : "access points"}`;
-    trackSummary.textContent = `${fixText} · ${apText} in this period`;
+    trackSummary.textContent = `${fixText} · ${apText}`;
     mapDataReady(track, accessPoints.error ? null : accessPoints, fitRoute);
     if (!latest.fix) showMapMessage(false);
     checkedAt.textContent = `Checked ${new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).format(stop)}`;
@@ -440,7 +494,7 @@ function initializeMap() {
       id: "wifi-ap-labels",
       type: "symbol",
       source: "wifi-aps",
-      minzoom: 15,
+      minzoom: 14,
       layout: {
         visibility: showAccessPoints ? "visible" : "none",
         "text-field": ["case", ["==", ["coalesce", ["get", "ssid"], ""], ""], "(hidden)", ["get", "ssid"]],
@@ -449,6 +503,8 @@ function initializeMap() {
         "text-offset": [0, 0.9],
         "text-anchor": "top",
         "text-optional": true,
+        // Strongest signals are placed first, so they keep their name when labels collide.
+        "symbol-sort-key": ["*", -1, ["coalesce", ["get", "rssi"], -100]],
       },
       paint: {
         "text-color": colorAsRgb("--color-ink"),
@@ -509,6 +565,9 @@ rangeButtons.forEach((button) => {
   button.addEventListener("click", () => setSelectedRange(button.dataset.range));
 });
 refreshButton.addEventListener("click", () => loadGpsData(false));
+timelineAll.addEventListener("click", () => {
+  if (mapReady) fitToPoints(trackPoints, 400);
+});
 apToggle.addEventListener("click", () => setAccessPointVisibility(!showAccessPoints));
 deviceSelect.addEventListener("change", () => setSelectedDevice(deviceSelect.value));
 heatmapSelect.addEventListener("change", () => setHeatmap(heatmapSelect.value));

@@ -7,9 +7,9 @@
     <meta name="color-scheme" content="dark">
     <title>GPS Logger · Map</title>
     <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css">
-    <link rel="stylesheet" href="/static/main.css?v=20261204">
+    <link rel="stylesheet" href="/static/main.css?v=20261207">
     <script defer src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
-    <script defer src="/static/app.js?v=20261204"></script>
+    <script defer src="/static/app.js?v=20261207"></script>
   </head>
   <body>
     <div class="app-shell">
@@ -59,6 +59,19 @@
               <p>GPS data could not be loaded. Check the server connection, then retry.</p>
             </div>
           </div>
+
+          <section class="timeline" id="timeline" aria-labelledby="timeline-title" hidden>
+            <div class="timeline__header">
+              <h2 id="timeline-title">Timeline</h2>
+              <span id="timeline-scale"></span>
+              <button class="button button--quiet timeline__all" id="timeline-all" type="button">Whole track</button>
+            </div>
+            <div class="timeline__bars" id="timeline-bars"></div>
+            <div class="timeline__axis">
+              <span id="timeline-start"></span>
+              <span id="timeline-end"></span>
+            </div>
+          </section>
         </section>
 
         <aside class="details-panel" aria-label="Latest GPS fixes">
@@ -71,10 +84,13 @@
             <span class="skeleton-line"></span>
           </div>
           <div id="device-fixes"></div>
-          <details class="history-list" id="history-list" hidden>
-            <summary id="history-list-summary">Fixes in this period</summary>
+          <section class="history-list" id="history-list" aria-labelledby="history-title" hidden>
+            <div class="history-list__header">
+              <h2 id="history-title">Recent fixes</h2>
+              <span id="history-count"></span>
+            </div>
             <ol id="history-fixes"></ol>
-          </details>
+          </section>
           <div class="panel-foot">
             <p>HDOP is the receiver’s dilution-of-precision value, not distance in metres.</p>
             <p id="checked-at">Waiting for server</p>
