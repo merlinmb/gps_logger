@@ -1,17 +1,38 @@
 "use strict";
 
 const rangeDurations = { "24h": 24 * 60 * 60 * 1000, "7d": 7 * 86400000, "30d": 30 * 86400000 };
+// A silence longer than this starts a new trip.
+const tripGapMs = 10 * 60 * 1000;
+const playbackDurationMs = 20_000;
+const timelineBuckets = 48;
 const rangeButtons = [...document.querySelectorAll("[data-range]")];
+const layersButton = document.querySelector("#layers-button");
+const layersMenu = document.querySelector("#layers-menu");
 const apToggle = document.querySelector("#ap-toggle");
 const devicePicker = document.querySelector("#device-picker");
 const deviceSelect = document.querySelector("#device-select");
 const heatmapSelect = document.querySelector("#heatmap-select");
-const deviceFixes = document.querySelector("#device-fixes");
+const heatmapLegend = document.querySelector("#heatmap-legend");
+const legendLow = document.querySelector("#legend-low");
+const legendHigh = document.querySelector("#legend-high");
 const refreshButton = document.querySelector("#refresh-button");
 const logoutButton = document.querySelector("#logout-button");
 const trackSummary = document.querySelector("#track-summary");
+const statFixes = document.querySelector("#stat-fixes");
+const statDistance = document.querySelector("#stat-distance");
+const statDuration = document.querySelector("#stat-duration");
+const statAccessPoints = document.querySelector("#stat-access-points");
+const detailsPanel = document.querySelector("#details-panel");
+const sheetToggle = document.querySelector("#sheet-toggle");
+const tabs = [...document.querySelectorAll("[data-tab]")];
+const panels = [...document.querySelectorAll("[data-panel]")];
+const deviceFixes = document.querySelector("#device-fixes");
 const fixState = document.querySelector("#fix-state");
-const historyList = document.querySelector("#history-list");
+const tripList = document.querySelector("#trip-list");
+const tripsState = document.querySelector("#trips-state");
+const apSearch = document.querySelector("#ap-search");
+const apState = document.querySelector("#ap-state");
+const apList = document.querySelector("#ap-list");
 const historyFixes = document.querySelector("#history-fixes");
 const historyCount = document.querySelector("#history-count");
 const timeline = document.querySelector("#timeline");
@@ -20,7 +41,9 @@ const timelineScale = document.querySelector("#timeline-scale");
 const timelineStart = document.querySelector("#timeline-start");
 const timelineEnd = document.querySelector("#timeline-end");
 const timelineAll = document.querySelector("#timeline-all");
-const timelineBuckets = 48;
+const playbackToggle = document.querySelector("#playback-toggle");
+const playbackScrub = document.querySelector("#playback-scrub");
+const playbackTime = document.querySelector("#playback-time");
 const mapMessage = document.querySelector("#map-message");
 const mapError = document.querySelector("#map-error");
 const checkedAt = document.querySelector("#checked-at");
@@ -33,14 +56,28 @@ let deviceIds = [];
 let showAccessPoints = true;
 let heatmapMode = "off";
 const heatmapLayers = { gps: "heat-gps", ap: "heat-ap", signal: "heat-signal" };
+const heatmapScales = { gps: ["Few", "Many"], ap: ["Few", "Many"], signal: ["Weak", "Strong"] };
 // Newbury, UK: shown until the first fixes arrive.
 const defaultCenter = [-1.3233, 51.4014];
+const relativeFormat = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
 
 let map;
 let mapReady = false;
 let fittedRoute = false;
 let requestInFlight = false;
 let trackPoints = [];
+let trips = [];
+let activeTrip = null;
+let accessPoints = [];
+let accessPointError = "";
+// Fixes per device, oldest first, for playback.
+let playbackFixes = new Map();
+let playbackStart = 0;
+let playbackEnd = 0;
+let playhead = 1;
+let playbackActive = false;
+let playing = false;
+let lastTick = 0;
 
 function colorAsRgb(tokenName) {
   const token = getComputedStyle(document.documentElement).getPropertyValue(tokenName).trim();
@@ -64,6 +101,83 @@ function colorAsRgb(tokenName) {
     return Math.round(Math.max(0, Math.min(1, srgb)) * 255);
   });
   return `rgb(${channels.join(", ")})`;
+}
+
+function formatNumber(value, digits = 1) {
+  return new Intl.NumberFormat(undefined, { maximumFractionDigits: digits }).format(value);
+}
+
+function formatTimestamp(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.valueOf())) return "Unknown time";
+  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
+}
+
+function formatClock(value) {
+  return new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).format(value);
+}
+
+function formatAxisTime(date) {
+  const options = selectedRange === "24h" ? { timeStyle: "short" } : { dateStyle: "medium" };
+  return new Intl.DateTimeFormat(undefined, options).format(date);
+}
+
+function formatDayHeading(date) {
+  const today = new Date();
+  const yesterday = new Date(Date.now() - 86400000);
+  if (date.toDateString() === today.toDateString()) return "Today";
+  if (date.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return new Intl.DateTimeFormat(undefined, { dateStyle: "full" }).format(date);
+}
+
+function formatDuration(milliseconds) {
+  const minutes = Math.round(milliseconds / 60000);
+  const hours = Math.floor(minutes / 60);
+  return hours ? `${hours} h ${minutes % 60} min` : `${minutes} min`;
+}
+
+function formatRelative(value) {
+  const seconds = Math.round((new Date(value).getTime() - Date.now()) / 1000);
+  for (const [unit, size] of [["day", 86400], ["hour", 3600], ["minute", 60]]) {
+    if (Math.abs(seconds) >= size) return relativeFormat.format(Math.round(seconds / size), unit);
+  }
+  return relativeFormat.format(0, "second");
+}
+
+function signalQuality(hdop) {
+  const value = Number(hdop);
+  if (!Number.isFinite(value)) return { label: "Unknown", tone: "unknown" };
+  if (value <= 1) return { label: "Good", tone: "good" };
+  if (value <= 2) return { label: "Fair", tone: "fair" };
+  return { label: "Poor", tone: "poor" };
+}
+
+function signalPercent(rssi) {
+  // -95 dBm is the weakest useful signal, -35 dBm is close to full strength.
+  return Math.round(Math.min(100, Math.max(0, ((Number(rssi) + 95) / 60) * 100)));
+}
+
+function distanceKm(from, to) {
+  const toRadians = (degrees) => (degrees * Math.PI) / 180;
+  const dLat = toRadians(to[1] - from[1]);
+  const dLon = toRadians(to[0] - from[0]);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(toRadians(from[1])) * Math.cos(toRadians(to[1])) * Math.sin(dLon / 2) ** 2;
+  return 6371 * 2 * Math.asin(Math.sqrt(h));
+}
+
+function statList(items) {
+  const list = document.createElement("dl");
+  list.className = "stat-list";
+  for (const [label, value] of items) {
+    const row = document.createElement("div");
+    const term = document.createElement("dt");
+    const detail = document.createElement("dd");
+    term.textContent = label;
+    detail.textContent = value;
+    row.append(term, detail);
+    list.append(row);
+  }
+  return list;
 }
 
 function setSelectedRange(range, updateHistory = true) {
@@ -105,9 +219,15 @@ async function loadDevices() {
   }
 }
 
+function setLayersOpen(open) {
+  layersMenu.hidden = !open;
+  layersButton.setAttribute("aria-expanded", String(open));
+}
+
 function setAccessPointVisibility(visible) {
   showAccessPoints = visible;
   apToggle.setAttribute("aria-pressed", String(visible));
+  apToggle.dataset.state = visible ? "On" : "Off";
   if (!mapReady) return;
   for (const layer of ["wifi-aps", "wifi-ap-labels"]) {
     map.setLayoutProperty(layer, "visibility", visible ? "visible" : "none");
@@ -116,30 +236,33 @@ function setAccessPointVisibility(visible) {
 
 function setHeatmap(mode) {
   heatmapMode = Object.hasOwn(heatmapLayers, mode) ? mode : "off";
+  heatmapLegend.hidden = heatmapMode === "off";
+  if (heatmapMode !== "off") {
+    [legendLow.textContent, legendHigh.textContent] = heatmapScales[heatmapMode];
+  }
   if (!mapReady) return;
   for (const [key, layer] of Object.entries(heatmapLayers)) {
     map.setLayoutProperty(layer, "visibility", key === heatmapMode ? "visible" : "none");
   }
 }
 
+function setTab(name) {
+  for (const tab of tabs) {
+    const active = tab.dataset.tab === name;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+  }
+  for (const panel of panels) panel.hidden = panel.dataset.panel !== name;
+}
+
 function deviceColor(device) {
-  const colors = [colorAsRgb("--color-accent"), colorAsRgb("--color-accent-2"), "rgb(214, 112, 196)", "rgb(72, 196, 196)"];
+  const colors = [colorAsRgb("--color-accent"), colorAsRgb("--color-success"), "rgb(214, 112, 196)", "rgb(72, 196, 196)"];
   return colors[Math.max(0, deviceIds.indexOf(device)) % colors.length];
 }
 
 function deviceColorExpression() {
   if (!deviceIds.length) return deviceColor(null);
   return ["match", ["get", "device"], ...deviceIds.flatMap((device) => [device, deviceColor(device)]), deviceColor(null)];
-}
-
-function formatNumber(value, digits = 1) {
-  return new Intl.NumberFormat(undefined, { maximumFractionDigits: digits }).format(value);
-}
-
-function formatTimestamp(value) {
-  const date = new Date(value);
-  if (Number.isNaN(date.valueOf())) return "Unknown time";
-  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
 }
 
 function setLatestFixes(entries) {
@@ -152,6 +275,8 @@ function setLatestFixes(entries) {
   for (const { device, fix } of entries) {
     const card = document.createElement("section");
     card.className = "device-fix";
+    const head = document.createElement("div");
+    head.className = "device-fix__head";
     const heading = document.createElement("h2");
     heading.className = "device-fix__name";
     const swatch = document.createElement("span");
@@ -159,24 +284,31 @@ function setLatestFixes(entries) {
     swatch.setAttribute("aria-hidden", "true");
     swatch.style.background = deviceColor(device);
     heading.append(swatch, device);
-    card.append(heading);
+    head.append(heading);
+    const status = document.createElement("p");
+    status.className = "device-fix__status";
+    card.append(head, status);
     if (!fix) {
-      const empty = document.createElement("p");
-      empty.className = "device-fix__empty";
-      empty.textContent = "No fix has reached the server yet.";
-      card.append(empty);
+      status.textContent = "No fix has reached the server yet.";
       deviceFixes.append(card);
       continue;
     }
+    const quality = signalQuality(fix.hdop);
+    const badge = document.createElement("span");
+    badge.className = `badge badge--${quality.tone}`;
+    badge.textContent = quality.tone === "unknown" ? "Unknown fix" : `${quality.label} fix`;
+    badge.title = `HDOP ${formatNumber(fix.hdop, 2)}`;
+    head.append(badge);
+    status.textContent = `Last fix ${formatRelative(fix.time)}`;
     const list = document.createElement("dl");
     list.className = "fix-data";
     const rows = [
-      ["fix-data__position", "Position", `${Number(fix.lat).toFixed(6)}, ${Number(fix.lon).toFixed(6)}`],
+      ["fix-data__wide", "Position", `${Number(fix.lat).toFixed(6)}, ${Number(fix.lon).toFixed(6)}`],
       ["", "Altitude", `${formatNumber(fix.alt_m)} m`],
       ["", "Speed", `${formatNumber(fix.speed_kmh)} km/h`],
       ["", "HDOP", formatNumber(fix.hdop, 2)],
       ["", "Satellites", String(fix.satellites)],
-      ["fix-data__time", "Recorded", formatTimestamp(fix.time)],
+      ["fix-data__wide", "Recorded", formatTimestamp(fix.time)],
     ];
     for (const [className, label, value] of rows) {
       const row = document.createElement("div");
@@ -200,12 +332,133 @@ function setLatestFixes(entries) {
   }
 }
 
-function setHistory(features) {
-  const points = features.filter((feature) => feature.geometry.type === "Point");
+function buildTrips(points) {
+  // Fixes arrive oldest first, so each device's list is already in time order.
+  const byDevice = new Map();
+  for (const feature of points) {
+    const device = feature.properties.device;
+    if (!byDevice.has(device)) byDevice.set(device, []);
+    byDevice.get(device).push(feature);
+  }
+  const built = [];
+  for (const [device, fixes] of byDevice) {
+    let current = [];
+    for (const fix of fixes) {
+      const last = current[current.length - 1];
+      if (last && new Date(fix.properties.time) - new Date(last.properties.time) > tripGapMs) {
+        built.push(summarizeTrip(device, current));
+        current = [];
+      }
+      current.push(fix);
+    }
+    if (current.length) built.push(summarizeTrip(device, current));
+  }
+  return built.sort((a, b) => b.end - a.end);
+}
+
+function summarizeTrip(device, fixes) {
+  let distance = 0;
+  let topSpeed = 0;
+  fixes.forEach((fix, index) => {
+    if (index) distance += distanceKm(fixes[index - 1].geometry.coordinates, fix.geometry.coordinates);
+    topSpeed = Math.max(topSpeed, Number(fix.properties.speed_kmh) || 0);
+  });
+  return {
+    device,
+    fixes,
+    distance,
+    topSpeed,
+    start: new Date(fixes[0].properties.time),
+    end: new Date(fixes[fixes.length - 1].properties.time),
+  };
+}
+
+function setTrips(points) {
+  trips = buildTrips(points);
+  activeTrip = null;
+  tripList.replaceChildren();
+  tripsState.textContent = trips.length
+    ? "A trip ends after the logger is silent for more than 10 minutes."
+    : "No trips in this period.";
+  let dayKey = null;
+  let dayList = null;
+  for (const trip of trips) {
+    const key = trip.start.toDateString();
+    if (key !== dayKey) {
+      dayKey = key;
+      const heading = document.createElement("h3");
+      heading.className = "day-heading";
+      heading.textContent = formatDayHeading(trip.start);
+      dayList = document.createElement("ol");
+      dayList.className = "day-list";
+      tripList.append(heading, dayList);
+    }
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    const title = document.createElement("span");
+    title.className = "trip__title";
+    const time = document.createElement("span");
+    time.textContent = `${formatClock(trip.start)} to ${formatClock(trip.end)}`;
+    title.append(time);
+    if (deviceIds.length > 1) {
+      const device = document.createElement("span");
+      device.className = "trip__device";
+      device.textContent = trip.device;
+      title.append(device);
+    }
+    button.type = "button";
+    button.className = "trip";
+    button.setAttribute("aria-pressed", "false");
+    button.append(
+      title,
+      statList([
+        ["Distance", `${formatNumber(trip.distance)} km`],
+        ["Duration", formatDuration(trip.end - trip.start)],
+        ["Top speed", `${formatNumber(trip.topSpeed)} km/h`],
+        ["Fixes", formatNumber(trip.fixes.length, 0)],
+      ]),
+    );
+    button.addEventListener("click", () => selectTrip(trip, button));
+    item.append(button);
+    dayList.append(item);
+  }
+}
+
+function selectTrip(trip, button) {
+  activeTrip = trip;
+  for (const other of tripList.querySelectorAll(".trip")) {
+    other.setAttribute("aria-pressed", String(other === button));
+  }
+  if (mapReady) fitToPoints(trip.fixes, 400);
+}
+
+function setStats(points) {
+  statFixes.textContent = formatNumber(points.length, 0);
+  statDistance.textContent = `${formatNumber(trips.reduce((sum, trip) => sum + trip.distance, 0))} km`;
+  statDuration.textContent = formatDuration(trips.reduce((sum, trip) => sum + (trip.end - trip.start), 0));
+}
+
+function setHistory(points) {
   historyFixes.replaceChildren();
-  historyList.hidden = points.length === 0;
-  historyCount.textContent = points.length > 10 ? `Latest 10 of ${points.length}` : `${points.length} in this period`;
-  for (const feature of points.slice(-10).reverse()) {
+  const recent = points.slice(-50).reverse();
+  historyCount.textContent = !points.length
+    ? "No fixes in this period"
+    : points.length > recent.length
+      ? `Latest ${recent.length} of ${points.length}`
+      : `${points.length} in this period`;
+  let dayKey = null;
+  let dayList = null;
+  for (const feature of recent) {
+    const date = new Date(feature.properties.time);
+    if (date.toDateString() !== dayKey) {
+      dayKey = date.toDateString();
+      const heading = document.createElement("h3");
+      heading.className = "day-heading";
+      heading.textContent = formatDayHeading(date);
+      dayList = document.createElement("ol");
+      dayList.className = "day-list";
+      historyFixes.append(heading, dayList);
+    }
     const item = document.createElement("li");
     const button = document.createElement("button");
     const time = document.createElement("span");
@@ -214,8 +467,8 @@ function setHistory(features) {
     button.type = "button";
     button.className = "history-fix";
     time.textContent = selectedDevice
-      ? formatTimestamp(feature.properties.time)
-      : `${formatTimestamp(feature.properties.time)} · ${feature.properties.device}`;
+      ? formatClock(date)
+      : `${formatClock(date)} ${feature.properties.device}`;
     position.textContent = `${Number(coordinates[1]).toFixed(5)}, ${Number(coordinates[0]).toFixed(5)}`;
     button.append(time, position);
     button.addEventListener("click", () => {
@@ -227,43 +480,68 @@ function setHistory(features) {
         .addTo(map);
     });
     item.append(button);
-    historyFixes.append(item);
+    dayList.append(item);
   }
 }
 
-function popupContent(properties) {
-  const content = document.createElement("div");
-  content.className = "map-popup";
-  const time = document.createElement("strong");
-  time.textContent = formatTimestamp(properties.time);
-  const position = document.createElement("span");
-  position.textContent = `${Number(properties.lat ?? 0).toFixed(6)}, ${Number(properties.lon ?? 0).toFixed(6)}`;
-  const device = document.createElement("span");
-  device.textContent = properties.device || "";
-  content.append(time, position, device);
-  return content;
+function renderAccessPoints() {
+  const query = apSearch.value.trim().toLowerCase();
+  const matches = accessPoints
+    .filter((feature) => {
+      const { ssid, bssid } = feature.properties;
+      return !query || (ssid || "").toLowerCase().includes(query) || bssid.includes(query);
+    })
+    .sort((a, b) => b.properties.rssi - a.properties.rssi);
+  apList.replaceChildren();
+  statAccessPoints.textContent = accessPointError ? "Unavailable" : formatNumber(accessPoints.length, 0);
+  if (accessPointError) {
+    apState.textContent = `Access points are unavailable: ${accessPointError}`;
+    return;
+  }
+  apState.textContent = query
+    ? `${matches.length} of ${accessPoints.length} match`
+    : `${accessPoints.length} ${accessPoints.length === 1 ? "access point" : "access points"} in this period`;
+  for (const feature of matches) {
+    const properties = feature.properties;
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    const name = document.createElement("span");
+    const dbm = document.createElement("span");
+    const meta = document.createElement("span");
+    const signal = document.createElement("span");
+    const level = document.createElement("span");
+    button.type = "button";
+    button.className = "ap-row";
+    name.className = "ap-row__name";
+    name.textContent = properties.ssid || "Hidden network";
+    dbm.className = "ap-row__dbm";
+    dbm.textContent = `${properties.rssi} dBm`;
+    meta.className = "ap-row__meta";
+    meta.textContent = [
+      properties.bssid,
+      `channel ${properties.channel}`,
+      properties.auth || "Security unknown",
+      properties.wifi6 ? "Wi-Fi 6" : "",
+    ].filter(Boolean).join(", ");
+    signal.className = "signal";
+    signal.setAttribute("aria-hidden", "true");
+    level.style.width = `${signalPercent(properties.rssi)}%`;
+    signal.append(level);
+    button.append(name, dbm, meta, signal);
+    button.addEventListener("click", () => showAccessPoint(feature));
+    item.append(button);
+    apList.append(item);
+  }
 }
 
-function accessPointPopupContent(properties) {
-  const content = document.createElement("div");
-  content.className = "map-popup";
-  const name = document.createElement("strong");
-  name.textContent = properties.ssid || "Hidden network";
-  content.append(name);
-  const details = [
-    properties.bssid,
-    `${properties.rssi} dBm · channel ${properties.channel}${properties.wifi6 ? " · Wi-Fi 6" : ""}`,
-    properties.auth,
-    `Strongest ${formatTimestamp(properties.time)}`,
-    properties.device ? `Seen by ${properties.device}` : "",
-  ];
-  for (const text of details) {
-    if (!text) continue;
-    const line = document.createElement("span");
-    line.textContent = text;
-    content.append(line);
-  }
-  return content;
+function showAccessPoint(feature) {
+  if (!mapReady) return;
+  const coordinates = feature.geometry.coordinates;
+  map.jumpTo({ center: coordinates, zoom: Math.max(map.getZoom(), 15) });
+  new maplibregl.Popup({ closeButton: true, maxWidth: "280px" })
+    .setLngLat(coordinates)
+    .setDOMContent(accessPointPopupContent(feature.properties))
+    .addTo(map);
 }
 
 function fitToPoints(features, duration = 0) {
@@ -295,7 +573,7 @@ function setTimeline(points, start, stop) {
     bar.type = "button";
     bar.className = "timeline__bar";
     bar.disabled = bucket.length === 0;
-    bar.title = `${formatTimestamp(bucketStart)} · ${bucket.length} ${bucket.length === 1 ? "fix" : "fixes"}`;
+    bar.title = `${formatTimestamp(bucketStart)}, ${bucket.length} ${bucket.length === 1 ? "fix" : "fixes"}`;
     bar.setAttribute("aria-label", bar.title);
     fill.style.height = bucket.length ? `max(2px, ${(bucket.length / busiest) * 100}%)` : "0";
     bar.append(fill);
@@ -312,15 +590,155 @@ function setTimeline(points, start, stop) {
   timelineEnd.textContent = formatAxisTime(stop);
 }
 
-function formatAxisTime(date) {
-  const options = selectedRange === "24h" ? { timeStyle: "short" } : { dateStyle: "medium" };
-  return new Intl.DateTimeFormat(undefined, options).format(date);
+function preparePlayback(points) {
+  playbackFixes = new Map();
+  for (const feature of points) {
+    const device = feature.properties.device;
+    if (!playbackFixes.has(device)) playbackFixes.set(device, []);
+    playbackFixes.get(device).push(feature);
+  }
+  const times = points.map((feature) => new Date(feature.properties.time).getTime());
+  playbackStart = times.length ? Math.min(...times) : 0;
+  playbackEnd = times.length ? Math.max(...times) : 0;
+  playbackActive = false;
+  stopPlayback();
+  playhead = 1;
+  playbackToggle.disabled = !points.length;
+  playbackScrub.disabled = !points.length;
+  playbackScrub.value = "1000";
+  playbackTime.textContent = "";
+  updatePlaybackLayers(playbackEnd);
 }
 
-function mapDataReady(collection, accessPoints, shouldFit) {
+function lastIndexAtOrBefore(fixes, time) {
+  let low = 0;
+  let high = fixes.length - 1;
+  let found = -1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if (new Date(fixes[middle].properties.time).getTime() <= time) {
+      found = middle;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return found;
+}
+
+function updatePlaybackLayers(time) {
+  if (!mapReady) return;
+  const trails = [];
+  const heads = [];
+  for (const [device, fixes] of playbackFixes) {
+    const index = lastIndexAtOrBefore(fixes, time);
+    if (index < 0) continue;
+    heads.push({ type: "Feature", geometry: fixes[index].geometry, properties: { device } });
+    if (index > 0) {
+      trails.push({
+        type: "Feature",
+        geometry: { type: "LineString", coordinates: fixes.slice(0, index + 1).map((fix) => fix.geometry.coordinates) },
+        properties: { device },
+      });
+    }
+  }
+  map.getSource("playback-trail").setData({ type: "FeatureCollection", features: trails });
+  map.getSource("playback-head").setData({ type: "FeatureCollection", features: heads });
+  for (const layer of ["playback-trail", "playback-head"]) {
+    map.setLayoutProperty(layer, "visibility", playbackActive ? "visible" : "none");
+  }
+}
+
+function updatePlaybackToggle() {
+  playbackToggle.textContent = playing ? "Pause" : playbackActive && playhead >= 1 ? "Replay" : "Play";
+}
+
+function setPlayhead(value) {
+  playhead = Math.min(1, Math.max(0, value));
+  const time = playbackStart + (playbackEnd - playbackStart) * playhead;
+  playbackScrub.value = String(Math.round(playhead * 1000));
+  playbackTime.textContent = formatTimestamp(new Date(time));
+  updatePlaybackToggle();
+  updatePlaybackLayers(time);
+}
+
+function stopPlayback() {
+  playing = false;
+  updatePlaybackToggle();
+}
+
+function togglePlayback() {
+  if (playing) {
+    stopPlayback();
+    return;
+  }
+  playbackActive = true;
+  if (playhead >= 1) setPlayhead(0);
+  playing = true;
+  lastTick = performance.now();
+  updatePlaybackToggle();
+  requestAnimationFrame(stepPlayback);
+}
+
+function stepPlayback(now) {
+  if (!playing) return;
+  setPlayhead(playhead + (now - lastTick) / playbackDurationMs);
+  lastTick = now;
+  if (playhead >= 1) {
+    stopPlayback();
+    return;
+  }
+  requestAnimationFrame(stepPlayback);
+}
+
+function showWholeTrack() {
+  stopPlayback();
+  playbackActive = false;
+  if (mapReady) {
+    updatePlaybackLayers(playbackStart + (playbackEnd - playbackStart) * playhead);
+    fitToPoints(trackPoints, 400);
+  }
+}
+
+function popupContent(properties) {
+  const content = document.createElement("div");
+  content.className = "map-popup";
+  const time = document.createElement("strong");
+  time.textContent = formatTimestamp(properties.time);
+  const position = document.createElement("span");
+  position.textContent = `${Number(properties.lat ?? 0).toFixed(6)}, ${Number(properties.lon ?? 0).toFixed(6)}`;
+  const device = document.createElement("span");
+  device.textContent = properties.device || "";
+  content.append(time, position, device);
+  return content;
+}
+
+function accessPointPopupContent(properties) {
+  const content = document.createElement("div");
+  content.className = "map-popup";
+  const name = document.createElement("strong");
+  name.textContent = properties.ssid || "Hidden network";
+  content.append(name);
+  const details = [
+    properties.bssid,
+    `${properties.rssi} dBm, channel ${properties.channel}${properties.wifi6 ? ", Wi-Fi 6" : ""}`,
+    properties.auth,
+    `Strongest ${formatTimestamp(properties.time)}`,
+    properties.device ? `Seen by ${properties.device}` : "",
+  ];
+  for (const text of details) {
+    if (!text) continue;
+    const line = document.createElement("span");
+    line.textContent = text;
+    content.append(line);
+  }
+  return content;
+}
+
+function mapDataReady(collection, wifiCollection, shouldFit) {
   if (!mapReady) return;
   map.getSource("gps-track").setData(collection);
-  map.getSource("wifi-aps").setData(accessPoints || { type: "FeatureCollection", features: [] });
+  map.getSource("wifi-aps").setData(wifiCollection || { type: "FeatureCollection", features: [] });
   const pointFeatures = collection.features.filter((feature) => feature.geometry.type === "Point");
   trackPoints = pointFeatures;
   mapMessage.hidden = true;
@@ -373,28 +791,27 @@ async function loadGpsData(fitRoute = false) {
     if (selectedDevice) query.set("device", selectedDevice);
     const deviceQuery = selectedDevice ? `?${new URLSearchParams({ device: selectedDevice })}` : "";
     // Access points are optional: a failure there must not hide the track.
-    const [latest, track, accessPoints] = await Promise.all([
+    const [latest, track, wifi] = await Promise.all([
       requestJson(`/api/latest${deviceQuery}`),
       requestJson(`/api/track?${query.toString()}`),
       requestJson(`/api/wifi?${query.toString()}`).catch((error) => ({ error })),
     ]);
 
+    const points = track.features.filter((feature) => feature.geometry.type === "Point");
     setLatestFixes(latest.devices || [{ device: latest.device, fix: latest.fix }]);
     showMapMessage(Boolean(latest.fix));
-    const points = track.features.filter((feature) => feature.geometry.type === "Point");
-    setHistory(track.features);
+    setHistory(points);
+    setTrips(points);
+    setStats(points);
     setTimeline(points, start, stop);
-    const fixText = points.length
-      ? `${points.length} ${points.length === 1 ? "fix" : "fixes"}`
-      : "No fixes";
-    const apCount = accessPoints.error ? 0 : accessPoints.features.length;
-    const apText = accessPoints.error
-      ? `access points unavailable: ${accessPoints.error.message}`
-      : `${apCount} ${apCount === 1 ? "access point" : "access points"}`;
-    trackSummary.textContent = `${fixText} · ${apText}`;
-    mapDataReady(track, accessPoints.error ? null : accessPoints, fitRoute);
+    preparePlayback(points);
+    accessPoints = wifi.error ? [] : wifi.features;
+    accessPointError = wifi.error ? wifi.error.message : "";
+    renderAccessPoints();
+    trackSummary.textContent = points.length ? "" : "No fixes in this period";
+    mapDataReady(track, wifi.error ? null : wifi, fitRoute);
     if (!latest.fix) showMapMessage(false);
-    checkedAt.textContent = `Checked ${new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).format(stop)}`;
+    checkedAt.textContent = `Checked ${formatClock(stop)}`;
   } catch (error) {
     if (error.message !== "Your session expired. Sign in again.") {
       trackSummary.textContent = "Track unavailable";
@@ -428,14 +845,11 @@ function initializeMap() {
   });
   map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
   map.on("load", () => {
-    map.addSource("gps-track", {
-      type: "geojson",
-      data: { type: "FeatureCollection", features: [] },
-    });
-    map.addSource("wifi-aps", {
-      type: "geojson",
-      data: { type: "FeatureCollection", features: [] },
-    });
+    const empty = { type: "FeatureCollection", features: [] };
+    map.addSource("gps-track", { type: "geojson", data: empty });
+    map.addSource("wifi-aps", { type: "geojson", data: empty });
+    map.addSource("playback-trail", { type: "geojson", data: empty });
+    map.addSource("playback-head", { type: "geojson", data: empty });
     const heatmapPaint = (weight) => ({
       "heatmap-weight": weight,
       "heatmap-radius": ["interpolate", ["linear"], ["zoom"], 8, 14, 13, 28, 16, 48],
@@ -507,8 +921,8 @@ function initializeMap() {
         "symbol-sort-key": ["*", -1, ["coalesce", ["get", "rssi"], -100]],
       },
       paint: {
-        "text-color": colorAsRgb("--color-ink"),
-        "text-halo-color": colorAsRgb("--color-paper"),
+        "text-color": colorAsRgb("--color-paper"),
+        "text-halo-color": colorAsRgb("--color-ink"),
         "text-halo-width": 1.5,
       },
     });
@@ -526,6 +940,29 @@ function initializeMap() {
           colorAsRgb("--color-ink"),
           colorAsRgb("--color-paper"),
         ],
+        "circle-stroke-width": 2,
+      },
+    });
+    map.addLayer({
+      id: "playback-trail",
+      type: "line",
+      source: "playback-trail",
+      layout: { visibility: "none", "line-cap": "round", "line-join": "round" },
+      paint: {
+        "line-color": colorAsRgb("--color-paper"),
+        "line-width": 3,
+        "line-opacity": 0.95,
+      },
+    });
+    map.addLayer({
+      id: "playback-head",
+      type: "circle",
+      source: "playback-head",
+      layout: { visibility: "none" },
+      paint: {
+        "circle-radius": 7,
+        "circle-color": colorAsRgb("--color-accent"),
+        "circle-stroke-color": colorAsRgb("--color-ink"),
         "circle-stroke-width": 2,
       },
     });
@@ -565,12 +1002,43 @@ rangeButtons.forEach((button) => {
   button.addEventListener("click", () => setSelectedRange(button.dataset.range));
 });
 refreshButton.addEventListener("click", () => loadGpsData(false));
-timelineAll.addEventListener("click", () => {
-  if (mapReady) fitToPoints(trackPoints, 400);
+layersButton.addEventListener("click", () => setLayersOpen(layersMenu.hidden));
+document.addEventListener("click", (event) => {
+  if (!layersMenu.hidden && !event.target.closest(".layers")) setLayersOpen(false);
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !layersMenu.hidden) {
+    setLayersOpen(false);
+    layersButton.focus();
+  }
 });
 apToggle.addEventListener("click", () => setAccessPointVisibility(!showAccessPoints));
 deviceSelect.addEventListener("change", () => setSelectedDevice(deviceSelect.value));
 heatmapSelect.addEventListener("change", () => setHeatmap(heatmapSelect.value));
+for (const [index, tab] of tabs.entries()) {
+  tab.addEventListener("click", () => setTab(tab.dataset.tab));
+  tab.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+    const offset = event.key === "ArrowRight" ? 1 : tabs.length - 1;
+    const next = tabs[(index + offset) % tabs.length];
+    next.focus();
+    setTab(next.dataset.tab);
+  });
+}
+sheetToggle.addEventListener("click", () => {
+  const open = !detailsPanel.classList.contains("is-open");
+  detailsPanel.classList.toggle("is-open", open);
+  sheetToggle.setAttribute("aria-expanded", String(open));
+  sheetToggle.textContent = open ? "Hide details" : "Show details";
+});
+timelineAll.addEventListener("click", showWholeTrack);
+playbackToggle.addEventListener("click", togglePlayback);
+playbackScrub.addEventListener("input", () => {
+  stopPlayback();
+  playbackActive = true;
+  setPlayhead(Number(playbackScrub.value) / 1000);
+});
+apSearch.addEventListener("input", renderAccessPoints);
 logoutButton.addEventListener("click", async () => {
   logoutButton.disabled = true;
   try {
@@ -592,4 +1060,6 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !requestInFlight) loadGpsData(false);
 });
 
+setTab("now");
+setHeatmap(heatmapSelect.value);
 loadDevices().then(initializeMap);

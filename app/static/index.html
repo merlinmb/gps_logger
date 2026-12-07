@@ -4,20 +4,20 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="description" content="A private map and trip history for your GPS logger.">
-    <meta name="color-scheme" content="dark">
-    <title>GPS Logger · Map</title>
+    <meta name="color-scheme" content="light">
+    <title>GPS Logger: map</title>
     <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css">
-    <link rel="stylesheet" href="/static/main.css?v=20261207">
+    <link rel="stylesheet" href="/static/main.css?v=20261207b">
     <script defer src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
-    <script defer src="/static/app.js?v=20261207"></script>
+    <script defer src="/static/app.js?v=20261207b"></script>
   </head>
-  <body>
+  <body class="app-body">
     <div class="app-shell">
       <header class="topbar">
         <a class="wordmark" href="/" aria-label="GPS Logger home">GPS Logger</a>
         <div class="topbar__actions">
           <span class="refresh-note">Refreshes every 30 seconds</span>
-          <button class="button button--quiet" id="refresh-button" type="button">Refresh now</button>
+          <button class="button" id="refresh-button" type="button">Refresh now</button>
           <button class="button button--text" id="logout-button" type="button">Sign out</button>
         </div>
       </header>
@@ -25,27 +25,38 @@
       <main class="workspace">
         <section class="map-panel" aria-label="GPS map and track">
           <div class="map-toolbar">
-            <div class="map-controls">
-              <div class="range-control" role="group" aria-label="Track time range">
+            <div class="toolbar-row">
+              <div class="segmented" role="group" aria-label="Track time range">
                 <button class="range-button" type="button" data-range="24h" aria-pressed="true">24 hours</button>
                 <button class="range-button" type="button" data-range="7d" aria-pressed="false">7 days</button>
                 <button class="range-button" type="button" data-range="30d" aria-pressed="false">30 days</button>
               </div>
-              <button class="range-button range-button--solo" id="ap-toggle" type="button" aria-pressed="true">Access points</button>
-              <label class="device-picker" id="device-picker" hidden>
-                <span class="visually-hidden">Device</span>
-                <select id="device-select"></select>
-              </label>
-              <label class="device-picker">
-                <span class="visually-hidden">Heatmap</span>
-                <select id="heatmap-select">
-                  <option value="off">No heatmap</option>
-                  <option value="gps">GPS density</option>
-                  <option value="ap">AP density</option>
-                  <option value="signal">AP signal strength</option>
-                </select>
-              </label>
+              <div class="layers">
+                <button class="button" id="layers-button" type="button" aria-expanded="false" aria-controls="layers-menu">Layers</button>
+                <div class="layers__menu" id="layers-menu" hidden>
+                  <button class="menu-toggle" id="ap-toggle" type="button" aria-pressed="true" data-state="On">Access points</button>
+                  <label class="field" id="device-picker" hidden>
+                    <span>Device</span>
+                    <select id="device-select"></select>
+                  </label>
+                  <label class="field">
+                    <span>Heatmap</span>
+                    <select id="heatmap-select">
+                      <option value="off">No heatmap</option>
+                      <option value="gps">GPS density</option>
+                      <option value="ap">Access point density</option>
+                      <option value="signal">Access point signal strength</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
             </div>
+            <dl class="stats" aria-label="Track totals">
+              <div><dt>Fixes</dt><dd id="stat-fixes">0</dd></div>
+              <div><dt>Distance</dt><dd id="stat-distance">0 km</dd></div>
+              <div><dt>Duration</dt><dd id="stat-duration">0 min</dd></div>
+              <div><dt>Access points</dt><dd id="stat-access-points">0</dd></div>
+            </dl>
             <p class="track-summary" id="track-summary" role="status" aria-live="polite">Loading track</p>
           </div>
 
@@ -58,41 +69,79 @@
             <div class="map-error" id="map-error" role="alert" hidden>
               <p>GPS data could not be loaded. Check the server connection, then retry.</p>
             </div>
+            <div class="legend" id="heatmap-legend" hidden>
+              <span id="legend-low">Few</span>
+              <span class="legend__ramp" aria-hidden="true"></span>
+              <span id="legend-high">Many</span>
+            </div>
           </div>
 
           <section class="timeline" id="timeline" aria-labelledby="timeline-title" hidden>
             <div class="timeline__header">
               <h2 id="timeline-title">Timeline</h2>
               <span id="timeline-scale"></span>
-              <button class="button button--quiet timeline__all" id="timeline-all" type="button">Whole track</button>
+              <button class="button button--quiet" id="timeline-all" type="button">Whole track</button>
             </div>
             <div class="timeline__bars" id="timeline-bars"></div>
             <div class="timeline__axis">
               <span id="timeline-start"></span>
               <span id="timeline-end"></span>
             </div>
+            <div class="playback">
+              <button class="button" id="playback-toggle" type="button" disabled>Play</button>
+              <label class="visually-hidden" for="playback-scrub">Playback position</label>
+              <input type="range" id="playback-scrub" min="0" max="1000" value="1000" disabled>
+              <span class="playback__time" id="playback-time" aria-live="off"></span>
+            </div>
           </section>
         </section>
 
-        <aside class="details-panel" aria-label="Latest GPS fixes">
-          <div class="panel-heading">
-            <h1>Latest fixes</h1>
+        <aside class="details-panel" id="details-panel" aria-label="GPS details">
+          <button class="sheet-toggle" id="sheet-toggle" type="button" aria-expanded="false" aria-controls="details-body">Show details</button>
+          <div class="tabs" role="tablist" aria-label="Details">
+            <button class="tab" id="tab-now" role="tab" type="button" data-tab="now" aria-controls="panel-now" aria-selected="true">Now</button>
+            <button class="tab" id="tab-trips" role="tab" type="button" data-tab="trips" aria-controls="panel-trips" aria-selected="false" tabindex="-1">Trips</button>
+            <button class="tab" id="tab-wifi" role="tab" type="button" data-tab="wifi" aria-controls="panel-wifi" aria-selected="false" tabindex="-1">Wi-Fi</button>
+            <button class="tab" id="tab-fixes" role="tab" type="button" data-tab="fixes" aria-controls="panel-fixes" aria-selected="false" tabindex="-1">Fixes</button>
           </div>
-          <div class="fix-state" id="fix-state" role="status" aria-live="polite">
-            <span class="skeleton-line"></span>
-            <span class="skeleton-line skeleton-line--short"></span>
-            <span class="skeleton-line"></span>
-          </div>
-          <div id="device-fixes"></div>
-          <section class="history-list" id="history-list" aria-labelledby="history-title" hidden>
-            <div class="history-list__header">
-              <h2 id="history-title">Recent fixes</h2>
-              <span id="history-count"></span>
+
+          <div class="details-body" id="details-body">
+            <div class="tab-panel" id="panel-now" role="tabpanel" aria-labelledby="tab-now" data-panel="now">
+              <div class="fix-state" id="fix-state" role="status" aria-live="polite">
+                <span class="skeleton-line"></span>
+                <span class="skeleton-line skeleton-line--short"></span>
+                <span class="skeleton-line"></span>
+              </div>
+              <div id="device-fixes"></div>
             </div>
-            <ol id="history-fixes"></ol>
-          </section>
+
+            <div class="tab-panel" id="panel-trips" role="tabpanel" aria-labelledby="tab-trips" data-panel="trips" hidden>
+              <p class="panel-note" id="trips-state"></p>
+              <div id="trip-list"></div>
+            </div>
+
+            <div class="tab-panel" id="panel-wifi" role="tabpanel" aria-labelledby="tab-wifi" data-panel="wifi" hidden>
+              <label class="search">
+                <span class="visually-hidden">Search access points</span>
+                <input class="text-field" id="ap-search" type="search" placeholder="Search by name or address">
+              </label>
+              <p class="panel-note" id="ap-state"></p>
+              <ol class="ap-list" id="ap-list"></ol>
+            </div>
+
+            <div class="tab-panel" id="panel-fixes" role="tabpanel" aria-labelledby="tab-fixes" data-panel="fixes" hidden>
+              <section class="history-list" id="history-list" aria-labelledby="history-title">
+                <div class="history-list__header">
+                  <h2 id="history-title">Recent fixes</h2>
+                  <span id="history-count"></span>
+                </div>
+                <div id="history-fixes"></div>
+              </section>
+            </div>
+          </div>
+
           <div class="panel-foot">
-            <p>HDOP is the receiver’s dilution-of-precision value, not distance in metres.</p>
+            <p>HDOP is the receiver’s dilution-of-precision value, not distance in metres. Good means 1 or lower.</p>
             <p id="checked-at">Waiting for server</p>
           </div>
         </aside>

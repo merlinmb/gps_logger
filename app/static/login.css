@@ -1,5 +1,5 @@
-/* Hallmark · app screen login · Wayfind night · states: default, hover, focus, active, disabled, loading, error, success */
-/* Hallmark · pre-emit critique: P4 H4 E4 S4 R5 V4 · weakest E, shares the dashboard tokens but keeps sign-in styling isolated */
+/* Hallmark · app screen login · theme: Coral · redesign: full · states: default, hover, focus, active, disabled, loading, error, success */
+/* Hallmark · pre-emit critique: P4 H4 E4 S4 R4 V4 · weakest E, sign-in shares the dashboard tokens and keeps its own styles */
 
 .button--primary {
   border-color: var(--color-accent);
