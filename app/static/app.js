@@ -70,6 +70,9 @@ let trips = [];
 let activeTrip = null;
 let accessPoints = [];
 let accessPointError = "";
+// The last /api/wifi response, reused by refreshes that skip access points.
+let lastWifi = null;
+let accessPointsLoadedAt = null;
 // Fixes per device, oldest first, for playback.
 let playbackFixes = new Map();
 let playbackStart = 0;
@@ -498,9 +501,10 @@ function renderAccessPoints() {
     apState.textContent = `Access points are unavailable: ${accessPointError}`;
     return;
   }
-  apState.textContent = query
+  const count = query
     ? `${matches.length} of ${accessPoints.length} match`
     : `${accessPoints.length} ${accessPoints.length === 1 ? "access point" : "access points"} in this period`;
+  apState.textContent = accessPointsLoadedAt ? `${count}, loaded ${formatClock(accessPointsLoadedAt)}` : count;
   for (const feature of matches) {
     const properties = feature.properties;
     const item = document.createElement("li");
@@ -777,7 +781,7 @@ async function requestJson(path, options = {}) {
   return result;
 }
 
-async function loadGpsData(fitRoute = false) {
+async function loadGpsData(fitRoute = false, { includeAccessPoints = true } = {}) {
   if (requestInFlight) return;
   requestInFlight = true;
   refreshButton.disabled = true;
@@ -791,11 +795,19 @@ async function loadGpsData(fitRoute = false) {
     if (selectedDevice) query.set("device", selectedDevice);
     const deviceQuery = selectedDevice ? `?${new URLSearchParams({ device: selectedDevice })}` : "";
     // Access points are optional: a failure there must not hide the track.
+    // Automatic refreshes skip them: the Wi-Fi query is slow and the last result still applies.
+    const wifiRequest = includeAccessPoints
+      ? requestJson(`/api/wifi?${query.toString()}`).catch((error) => ({ error }))
+      : Promise.resolve(lastWifi || { features: [] });
     const [latest, track, wifi] = await Promise.all([
       requestJson(`/api/latest${deviceQuery}`),
       requestJson(`/api/track?${query.toString()}`),
-      requestJson(`/api/wifi?${query.toString()}`).catch((error) => ({ error })),
+      wifiRequest,
     ]);
+    if (includeAccessPoints) {
+      lastWifi = wifi;
+      accessPointsLoadedAt = stop;
+    }
 
     const points = track.features.filter((feature) => feature.geometry.type === "Point");
     setLatestFixes(latest.devices || [{ device: latest.device, fix: latest.fix }]);
@@ -1054,10 +1066,10 @@ window.addEventListener("popstate", () => {
   setSelectedRange(Object.hasOwn(rangeDurations, range) ? range : "24h", false);
 });
 window.setInterval(() => {
-  if (!document.hidden) loadGpsData(false);
+  if (!document.hidden) loadGpsData(false, { includeAccessPoints: false });
 }, 30_000);
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && !requestInFlight) loadGpsData(false);
+  if (!document.hidden && !requestInFlight) loadGpsData(false, { includeAccessPoints: false });
 });
 
 setTab("now");

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -12,7 +13,7 @@ import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
@@ -43,6 +44,11 @@ DEVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 BSSID_PATTERN = re.compile(r"^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$")
 LOGIN_WINDOW_SECONDS = 900
 MAX_LOGIN_FAILURES = 10
+WIFI_ROLLUP_INTERVAL_SECONDS = 3_600
+# Finished days are re-rolled on every run, so late uploads for them are picked up.
+WIFI_ROLLUP_RECENT_DAYS = 2
+# The longest range the dashboard offers.
+WIFI_ROLLUP_BACKFILL_DAYS = 31
 
 
 def _read_secret(name: str) -> str:
@@ -197,6 +203,26 @@ def _initialize_database(database_path: Path) -> None:
             )
             """
         )
+        # One strongest sighting per device, access point and UTC day.
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS wifi_daily (
+                device TEXT NOT NULL,
+                day TEXT NOT NULL,
+                bssid TEXT NOT NULL,
+                ssid TEXT NOT NULL,
+                rssi INTEGER NOT NULL,
+                channel INTEGER,
+                auth TEXT,
+                wifi6 INTEGER,
+                lat REAL NOT NULL,
+                lon REAL NOT NULL,
+                seen_at TEXT NOT NULL,
+                PRIMARY KEY (device, day, bssid)
+            )
+            """
+        )
+        connection.execute("CREATE TABLE IF NOT EXISTS wifi_rollup_days (day TEXT PRIMARY KEY)")
 
 
 def _number(value: Any, name: str, *, default: float | None = None) -> float:
@@ -665,7 +691,7 @@ def _resolve_devices(settings: Settings, device: str | None) -> list[str]:
     return [device]
 
 
-def _time_range(from_time: str | None, to_time: str | None) -> tuple[str, str]:
+def _time_bounds(from_time: str | None, to_time: str | None) -> tuple[datetime, datetime]:
     now = datetime.now(timezone.utc)
     start = _parse_time(from_time, now - timedelta(days=7), "from")
     stop = _parse_time(to_time, now, "to")
@@ -676,15 +702,205 @@ def _time_range(from_time: str | None, to_time: str | None) -> tuple[str, str]:
             status_code=422,
             detail=f"Track range cannot exceed {MAX_TRACK_DAYS} days",
         )
-    return (
-        start.isoformat().replace("+00:00", "Z"),
-        stop.isoformat().replace("+00:00", "Z"),
+    return start, stop
+
+
+def _iso_utc(moment: datetime) -> str:
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _time_range(from_time: str | None, to_time: str | None) -> tuple[str, str]:
+    start, stop = _time_bounds(from_time, to_time)
+    return _iso_utc(start), _iso_utc(stop)
+
+
+def _utc_midnight(day: date) -> datetime:
+    return datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+
+
+def _full_utc_days(start: datetime, stop: datetime) -> list[date]:
+    """The UTC days lying wholly inside the range."""
+    day = start.date() if start == _utc_midnight(start.date()) else start.date() + timedelta(days=1)
+    days = []
+    while _utc_midnight(day + timedelta(days=1)) <= stop:
+        days.append(day)
+        day += timedelta(days=1)
+    return days
+
+
+def _uncovered_intervals(
+    start: datetime,
+    stop: datetime,
+    rolled: set[date],
+) -> list[tuple[datetime, datetime]]:
+    """The parts of the range that the rolled-up days do not cover."""
+    intervals: list[tuple[datetime, datetime]] = []
+    cursor = start
+    while cursor < stop:
+        piece_end = min(_utc_midnight(cursor.date() + timedelta(days=1)), stop)
+        if cursor.date() not in rolled:
+            if intervals and intervals[-1][1] == cursor:
+                intervals[-1] = (intervals[-1][0], piece_end)
+            else:
+                intervals.append((cursor, piece_end))
+        cursor = piece_end
+    return intervals
+
+
+def _strongest_access_points_flux(
+    settings: Settings,
+    device_ids: list[str],
+    start_text: str,
+    stop_text: str,
+    group_columns: list[str],
+    limit: int | None = None,
+) -> str:
+    # One row per group: its strongest sighting, with that sighting's position and name.
+    group = ", ".join(_flux_string(column) for column in group_columns)
+    flux = (
+        f'from(bucket: {_flux_string(settings.influx_bucket)})\n'
+        f'|> range(start: time(v: {_flux_string(start_text)}), '
+        f'stop: time(v: {_flux_string(stop_text)}))\n'
+        '|> filter(fn: (r) => r._measurement == "wifi" and '
+        f'{_device_filter(device_ids)})\n'
+        '|> filter(fn: (r) => r._field == "bssid" or r._field == "ssid" or '
+        'r._field == "rssi" or r._field == "channel" or r._field == "auth" or '
+        'r._field == "wifi6" or r._field == "lat" or r._field == "lon")\n'
+        '|> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")\n'
+        f"|> group(columns: [{group}])\n"
+        '|> max(column: "rssi")\n'
+        '|> group()'
     )
+    if limit is not None:
+        flux += f"\n|> limit(n: {limit})"
+    return flux
+
+
+def _strongest_per_bssid(access_points: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    strongest: dict[str, dict[str, Any]] = {}
+    for access_point in access_points:
+        if access_point["lat"] is None or access_point["lon"] is None:
+            continue
+        current = strongest.get(access_point["bssid"])
+        if current is None or (access_point["rssi"] or -1000) > (current["rssi"] or -1000):
+            strongest[access_point["bssid"]] = access_point
+    return list(strongest.values())
+
+
+def _rolled_wifi_days(database_path: Path, days: list[date]) -> set[date]:
+    if not days:
+        return set()
+    placeholders = ", ".join("?" for _ in days)
+    with _connect(database_path) as connection:
+        rows = connection.execute(
+            f"SELECT day FROM wifi_rollup_days WHERE day IN ({placeholders})",
+            [day.isoformat() for day in days],
+        ).fetchall()
+    return {date.fromisoformat(row[0]) for row in rows}
+
+
+def _cached_access_points(
+    database_path: Path,
+    days: set[date],
+    device_ids: list[str],
+) -> list[dict[str, Any]]:
+    if not days:
+        return []
+    day_placeholders = ", ".join("?" for _ in days)
+    device_placeholders = ", ".join("?" for _ in device_ids)
+    with _connect(database_path) as connection:
+        rows = connection.execute(
+            f"""
+            SELECT device, bssid, ssid, rssi, channel, auth, wifi6, lat, lon, seen_at
+            FROM wifi_daily
+            WHERE day IN ({day_placeholders}) AND device IN ({device_placeholders})
+            """,
+            [day.isoformat() for day in days] + device_ids,
+        ).fetchall()
+    return [
+        {
+            "time": seen_at,
+            "device": device,
+            "bssid": bssid,
+            "ssid": ssid,
+            "rssi": rssi,
+            "channel": channel,
+            "auth": auth,
+            "wifi6": None if wifi6 is None else bool(wifi6),
+            "lat": lat,
+            "lon": lon,
+        }
+        for device, bssid, ssid, rssi, channel, auth, wifi6, lat, lon, seen_at in rows
+    ]
+
+
+def _roll_up_wifi_day(settings: Settings, query_api: Any, day: date) -> None:
+    start = _utc_midnight(day)
+    flux = _strongest_access_points_flux(
+        settings,
+        settings.device_ids,
+        _iso_utc(start),
+        _iso_utc(start + timedelta(days=1)),
+        ["device", "bssid"],
+    )
+    rows = []
+    for table in query_api.query(query=flux, org=settings.influx_org):
+        for record in table.records:
+            access_point = _access_point_from_record(record)
+            if access_point["lat"] is None or access_point["lon"] is None or access_point["rssi"] is None:
+                continue
+            rows.append(
+                (
+                    access_point["device"] or settings.device_id,
+                    day.isoformat(),
+                    access_point["bssid"],
+                    access_point["ssid"] or "",
+                    int(access_point["rssi"]),
+                    access_point["channel"],
+                    access_point["auth"],
+                    None if access_point["wifi6"] is None else int(bool(access_point["wifi6"])),
+                    access_point["lat"],
+                    access_point["lon"],
+                    access_point["time"],
+                )
+            )
+    # Replace the day in one transaction, so a failed run never leaves it half written.
+    with _connect(settings.database_path) as connection:
+        connection.execute("DELETE FROM wifi_daily WHERE day = ?", (day.isoformat(),))
+        connection.executemany("INSERT INTO wifi_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        connection.execute("INSERT OR REPLACE INTO wifi_rollup_days (day) VALUES (?)", (day.isoformat(),))
+
+
+def _roll_up_recent_wifi(settings: Settings, query_api: Any) -> int:
+    today = datetime.now(timezone.utc).date()
+    completed = [today - timedelta(days=offset) for offset in range(1, WIFI_ROLLUP_BACKFILL_DAYS + 1)]
+    done = _rolled_wifi_days(settings.database_path, completed)
+    to_roll = [
+        day
+        for offset, day in enumerate(completed, start=1)
+        if offset <= WIFI_ROLLUP_RECENT_DAYS or day not in done
+    ]
+    for day in to_roll:
+        _roll_up_wifi_day(settings, query_api, day)
+    return len(to_roll)
+
+
+async def _wifi_rollup_loop(settings: Settings, query_api: Any) -> None:
+    while True:
+        try:
+            rolled = await run_in_threadpool(_roll_up_recent_wifi, settings, query_api)
+            logger.info("Wi-Fi daily roll-up wrote %d day(s)", rolled)
+        except (InfluxDBError, ApiException, UrllibHTTPError, sqlite3.Error):
+            logger.exception("Wi-Fi daily roll-up failed; the next run will retry")
+        await asyncio.sleep(WIFI_ROLLUP_INTERVAL_SECONDS)
+
 
 
 def create_app(
     settings: Settings | None = None,
     influx_client: Any | None = None,
+    *,
+    background_jobs: bool = True,
 ) -> FastAPI:
     from contextlib import asynccontextmanager
 
@@ -702,9 +918,14 @@ def create_app(
         application.state.influx_client = client
         application.state.write_api = client.write_api(write_options=SYNCHRONOUS)
         application.state.query_api = client.query_api()
+        rollup = None
+        if background_jobs:
+            rollup = asyncio.create_task(_wifi_rollup_loop(active_settings, application.state.query_api))
         try:
             yield
         finally:
+            if rollup is not None:
+                rollup.cancel()
             client.close()
 
     application = FastAPI(
@@ -940,25 +1161,25 @@ def create_app(
         if not _valid_session(active_settings, request.cookies.get(SESSION_COOKIE)):
             raise HTTPException(status_code=401, detail="Sign in to view GPS data")
         device_ids = _resolve_devices(active_settings, device)
-        start_text, stop_text = _time_range(from_time, to_time)
-        # One feature per BSSID, placed at its strongest-signal observation,
-        # which is the best single estimate of where the access point is.
-        query = (
-            f'from(bucket: {_flux_string(active_settings.influx_bucket)})\n'
-            f'|> range(start: time(v: {_flux_string(start_text)}), '
-            f'stop: time(v: {_flux_string(stop_text)}))\n'
-            '|> filter(fn: (r) => r._measurement == "wifi" and '
-            f'{_device_filter(device_ids)})\n'
-            '|> filter(fn: (r) => r._field == "bssid" or r._field == "ssid" or '
-            'r._field == "rssi" or r._field == "channel" or r._field == "auth" or '
-            'r._field == "wifi6" or r._field == "lat" or r._field == "lon")\n'
-            '|> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")\n'
-            '|> group(columns: ["bssid"])\n'
-            '|> max(column: "rssi")\n'
-            '|> group()\n'
-            f"|> limit(n: {MAX_WIFI_ACCESS_POINTS + 1})"
-        )
-        access_points = await _query_records(request, query, _access_point_from_record)
+        start, stop = _time_bounds(from_time, to_time)
+        # Finished days come from the daily roll-up, which is quick to read; the rest
+        # (today, and days not yet rolled up) is read from InfluxDB.
+        rolled = _rolled_wifi_days(active_settings.database_path, _full_utc_days(start, stop))
+        access_points = _cached_access_points(active_settings.database_path, rolled, device_ids)
+        for live_start, live_stop in _uncovered_intervals(start, stop, rolled):
+            access_points += await _query_records(
+                request,
+                _strongest_access_points_flux(
+                    active_settings,
+                    device_ids,
+                    _iso_utc(live_start),
+                    _iso_utc(live_stop),
+                    ["bssid"],
+                    limit=MAX_WIFI_ACCESS_POINTS + 1,
+                ),
+                _access_point_from_record,
+            )
+        access_points = _strongest_per_bssid(access_points)
         if len(access_points) > MAX_WIFI_ACCESS_POINTS:
             raise HTTPException(
                 status_code=422,
@@ -971,7 +1192,6 @@ def create_app(
                 "properties": {**ap, "kind": "access_point"},
             }
             for ap in access_points
-            if ap["lat"] is not None and ap["lon"] is not None
         ]
         return {"type": "FeatureCollection", "devices": device_ids, "features": features}
 

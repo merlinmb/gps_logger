@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import json
 import re
 import secrets
@@ -12,7 +12,14 @@ from influxdb_client.rest import ApiException
 
 import pytest
 
-from app.main import Settings, _parse_extra_devices, create_app
+from app.main import (
+    Settings,
+    _full_utc_days,
+    _parse_extra_devices,
+    _roll_up_wifi_day,
+    _uncovered_intervals,
+    create_app,
+)
 
 TEST_USERNAME = "gps-admin"
 TEST_PASSWORD = secrets.token_urlsafe(24)
@@ -131,7 +138,7 @@ def make_client(database_path: Path) -> tuple[TestClient, FakeInflux]:
         extra_devices=(("m5-plus2-01", TEST_M5_TOKEN),),
     )
     influx = FakeInflux()
-    app = create_app(settings, influx)
+    app = create_app(settings, influx, background_jobs=False)
     return TestClient(app, follow_redirects=False), influx
 
 
@@ -397,6 +404,42 @@ def test_wifi_endpoint_returns_access_points_for_the_selected_device(tmp_path: P
         assert feature["properties"]["ssid"] == "Cafe"
         assert 'r.device == "m5-plus2-01"' in influx.queries[-1]
         assert client.get("/api/wifi?device=other").status_code == 404
+
+
+def test_finished_days_are_served_from_the_daily_rollup(tmp_path: Path) -> None:
+    client, influx = make_client(tmp_path / "gps.sqlite3")
+    with client:
+        sign_in(client)
+        _roll_up_wifi_day(client.app.state.settings, influx, date(2025, 12, 3))
+        queries_before = len(influx.queries)
+        response = client.get("/api/wifi?from=2025-12-03T00:00:00Z&to=2025-12-04T00:00:00Z")
+        assert response.status_code == 200
+        assert len(influx.queries) == queries_before  # no Influx query for a finished day
+        feature = response.json()["features"][0]
+        assert feature["properties"]["ssid"] == "Cafe"
+        assert feature["properties"]["device"] == "xiao-c6-01"
+        assert feature["geometry"]["coordinates"] == [-122.3491, 47.6206]
+
+
+def test_unfinished_days_are_read_from_influxdb(tmp_path: Path) -> None:
+    client, influx = make_client(tmp_path / "gps.sqlite3")
+    with client:
+        sign_in(client)
+        queries_before = len(influx.queries)
+        assert client.get("/api/wifi?from=2025-12-03T12:00:00Z&to=2025-12-03T18:00:00Z").status_code == 200
+        assert len(influx.queries) == queries_before + 1
+        assert 'start: time(v: "2025-12-03T12:00:00Z")' in influx.queries[-1]
+
+
+def test_range_split_only_uses_the_rollup_for_whole_days() -> None:
+    start = datetime(2025, 12, 1, 12, tzinfo=timezone.utc)
+    stop = datetime(2025, 12, 4, 6, tzinfo=timezone.utc)
+    days = _full_utc_days(start, stop)
+    assert days == [date(2025, 12, 2), date(2025, 12, 3)]
+    assert _uncovered_intervals(start, stop, set(days)) == [
+        (start, datetime(2025, 12, 2, tzinfo=timezone.utc)),
+        (datetime(2025, 12, 4, tzinfo=timezone.utc), stop),
+    ]
 
 
 def test_devices_and_latest_use_the_requested_device(tmp_path: Path) -> None:
