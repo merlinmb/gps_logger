@@ -358,14 +358,14 @@ body.app-body {
 .legend {
   position: absolute;
   z-index: var(--z-raised);
-  right: var(--space-md);
+  left: var(--space-md);
   bottom: var(--space-md);
   display: grid;
-  grid-template-columns: auto minmax(0, 120px) auto;
+  grid-template-columns: auto auto minmax(0, 120px) auto;
   align-items: center;
-  gap: var(--space-xs);
+  gap: var(--space-2xs) var(--space-xs);
   padding: var(--space-xs) var(--space-sm);
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-card);
   background: var(--color-cotton);
   color: var(--color-ink-2);
   font-size: var(--text-xs);
@@ -376,6 +376,14 @@ body.app-body {
   height: 8px;
   border-radius: var(--radius-pill);
   background: linear-gradient(90deg, transparent, var(--color-accent), var(--color-accent-2));
+}
+
+.legend__ramp[data-mode="gps"] {
+  background: linear-gradient(90deg, transparent, var(--color-heat-gps), var(--color-heat-gps-2));
+}
+
+.legend__name {
+  color: var(--color-muted);
 }
 
 .timeline {

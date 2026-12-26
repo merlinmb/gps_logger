@@ -3,7 +3,10 @@
 const rangeDurations = { "24h": 24 * 60 * 60 * 1000, "7d": 7 * 86400000, "30d": 30 * 86400000 };
 // A silence longer than this starts a new trip.
 const tripGapMs = 10 * 60 * 1000;
-const playbackDurationMs = 20_000;
+// Playback gives every fix the same screen time, so gaps between trips are skipped.
+const playbackMsPerFix = 100;
+const playbackMinMs = 10_000;
+const playbackMaxMs = 60_000;
 const timelineBuckets = 48;
 const rangeButtons = [...document.querySelectorAll("[data-range]")];
 const layersButton = document.querySelector("#layers-button");
@@ -13,8 +16,6 @@ const devicePicker = document.querySelector("#device-picker");
 const deviceSelect = document.querySelector("#device-select");
 const heatmapToggles = [...document.querySelectorAll("[data-heatmap]")];
 const heatmapLegend = document.querySelector("#heatmap-legend");
-const legendLow = document.querySelector("#legend-low");
-const legendHigh = document.querySelector("#legend-high");
 const refreshButton = document.querySelector("#refresh-button");
 const logoutButton = document.querySelector("#logout-button");
 const trackSummary = document.querySelector("#track-summary");
@@ -57,6 +58,7 @@ let showAccessPoints = true;
 const heatmapModes = new Set();
 const heatmapLayers = { gps: "heat-gps", ap: "heat-ap", signal: "heat-signal" };
 const heatmapScales = { gps: ["Few", "Many"], ap: ["Few", "Many"], signal: ["Weak", "Strong"] };
+const heatmapNames = { gps: "GPS", ap: "AP density", signal: "AP signal" };
 // Newbury, UK: shown until the first fixes arrive.
 const defaultCenter = [-1.3233, 51.4014];
 const relativeFormat = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
@@ -73,10 +75,11 @@ let accessPointError = "";
 // The last /api/wifi response, reused by refreshes that skip access points.
 let lastWifi = null;
 let accessPointsLoadedAt = null;
-// Fixes per device, oldest first, for playback.
+// Fixes per device, oldest first, for playback, each with its time in ms.
 let playbackFixes = new Map();
-let playbackStart = 0;
-let playbackEnd = 0;
+// Times of every fix from all devices, oldest first; the playhead steps through these.
+let playbackTimes = [];
+let playbackDurationMs = playbackMinMs;
 let playhead = 1;
 let playbackActive = false;
 let playing = false;
@@ -241,9 +244,23 @@ function setHeatmap(mode, visible) {
   if (visible) heatmapModes.add(mode);
   else heatmapModes.delete(mode);
   heatmapLegend.hidden = heatmapModes.size === 0;
-  // All heatmaps share one colour ramp, so the scale is named only when one is shown.
-  [legendLow.textContent, legendHigh.textContent] =
-    heatmapModes.size === 1 ? heatmapScales[[...heatmapModes][0]] : ["Low", "High"];
+  heatmapLegend.replaceChildren();
+  for (const key of Object.keys(heatmapLayers)) {
+    if (!heatmapModes.has(key)) continue;
+    const [low, high] = heatmapScales[key];
+    const name = document.createElement("span");
+    name.className = "legend__name";
+    name.textContent = heatmapNames[key];
+    const ramp = document.createElement("span");
+    ramp.className = "legend__ramp";
+    ramp.dataset.mode = key;
+    ramp.setAttribute("aria-hidden", "true");
+    const lowLabel = document.createElement("span");
+    lowLabel.textContent = low;
+    const highLabel = document.createElement("span");
+    highLabel.textContent = high;
+    heatmapLegend.append(name, lowLabel, ramp, highLabel);
+  }
   if (!mapReady) return;
   map.setLayoutProperty(heatmapLayers[mode], "visibility", visible ? "visible" : "none");
 }
@@ -598,11 +615,13 @@ function preparePlayback(points) {
   for (const feature of points) {
     const device = feature.properties.device;
     if (!playbackFixes.has(device)) playbackFixes.set(device, []);
-    playbackFixes.get(device).push(feature);
+    playbackFixes.get(device).push({
+      time: new Date(feature.properties.time).getTime(),
+      coordinates: feature.geometry.coordinates,
+    });
   }
-  const times = points.map((feature) => new Date(feature.properties.time).getTime());
-  playbackStart = times.length ? Math.min(...times) : 0;
-  playbackEnd = times.length ? Math.max(...times) : 0;
+  playbackTimes = [...playbackFixes.values()].flat().map((fix) => fix.time).sort((a, b) => a - b);
+  playbackDurationMs = Math.min(playbackMaxMs, Math.max(playbackMinMs, playbackTimes.length * playbackMsPerFix));
   playbackActive = false;
   stopPlayback();
   playhead = 1;
@@ -610,7 +629,16 @@ function preparePlayback(points) {
   playbackScrub.disabled = !points.length;
   playbackScrub.value = "1000";
   playbackTime.textContent = "";
-  updatePlaybackLayers(playbackEnd);
+  updatePlaybackLayers(playheadTime(1));
+}
+
+// The time at a playhead position: each step between consecutive fixes gets the same share.
+function playheadTime(value) {
+  if (!playbackTimes.length) return 0;
+  const position = value * (playbackTimes.length - 1);
+  const index = Math.floor(position);
+  if (index >= playbackTimes.length - 1) return playbackTimes[playbackTimes.length - 1];
+  return playbackTimes[index] + (playbackTimes[index + 1] - playbackTimes[index]) * (position - index);
 }
 
 function lastIndexAtOrBefore(fixes, time) {
@@ -619,7 +647,7 @@ function lastIndexAtOrBefore(fixes, time) {
   let found = -1;
   while (low <= high) {
     const middle = (low + high) >> 1;
-    if (new Date(fixes[middle].properties.time).getTime() <= time) {
+    if (fixes[middle].time <= time) {
       found = middle;
       low = middle + 1;
     } else {
@@ -636,11 +664,27 @@ function updatePlaybackLayers(time) {
   for (const [device, fixes] of playbackFixes) {
     const index = lastIndexAtOrBefore(fixes, time);
     if (index < 0) continue;
-    heads.push({ type: "Feature", geometry: fixes[index].geometry, properties: { device } });
-    if (index > 0) {
+    const fix = fixes[index];
+    const next = fixes[index + 1];
+    let head = fix.coordinates;
+    // Glide between fixes of one trip; jump between trips.
+    if (next && next.time - fix.time <= tripGapMs && next.time > fix.time) {
+      const fraction = (time - fix.time) / (next.time - fix.time);
+      head = fix.coordinates.map((value, axis) => value + (next.coordinates[axis] - value) * fraction);
+    }
+    heads.push({ type: "Feature", geometry: { type: "Point", coordinates: head }, properties: { device } });
+    // One line per trip, so the trail does not cut straight across gaps.
+    const segments = [[]];
+    for (let i = 0; i <= index; i += 1) {
+      if (i > 0 && fixes[i].time - fixes[i - 1].time > tripGapMs) segments.push([]);
+      segments[segments.length - 1].push(fixes[i].coordinates);
+    }
+    if (head !== fix.coordinates) segments[segments.length - 1].push(head);
+    const lines = segments.filter((segment) => segment.length > 1);
+    if (lines.length) {
       trails.push({
         type: "Feature",
-        geometry: { type: "LineString", coordinates: fixes.slice(0, index + 1).map((fix) => fix.geometry.coordinates) },
+        geometry: { type: "MultiLineString", coordinates: lines },
         properties: { device },
       });
     }
@@ -658,7 +702,7 @@ function updatePlaybackToggle() {
 
 function setPlayhead(value) {
   playhead = Math.min(1, Math.max(0, value));
-  const time = playbackStart + (playbackEnd - playbackStart) * playhead;
+  const time = playheadTime(playhead);
   playbackScrub.value = String(Math.round(playhead * 1000));
   playbackTime.textContent = formatTimestamp(new Date(time));
   updatePlaybackToggle();
@@ -698,7 +742,7 @@ function showWholeTrack() {
   stopPlayback();
   playbackActive = false;
   if (mapReady) {
-    updatePlaybackLayers(playbackStart + (playbackEnd - playbackStart) * playhead);
+    updatePlaybackLayers(playheadTime(playhead));
     fitToPoints(trackPoints, 400);
   }
 }
@@ -861,7 +905,7 @@ function initializeMap() {
     map.addSource("wifi-aps", { type: "geojson", data: empty });
     map.addSource("playback-trail", { type: "geojson", data: empty });
     map.addSource("playback-head", { type: "geojson", data: empty });
-    const heatmapPaint = (weight) => ({
+    const heatmapPaint = (weight, color, color2, top) => ({
       "heatmap-weight": weight,
       "heatmap-radius": ["interpolate", ["linear"], ["zoom"], 8, 14, 13, 28, 16, 48],
       "heatmap-intensity": ["interpolate", ["linear"], ["zoom"], 8, 1, 16, 2.5],
@@ -869,26 +913,30 @@ function initializeMap() {
       "heatmap-color": [
         "interpolate", ["linear"], ["heatmap-density"],
         0, "rgba(0, 0, 0, 0)",
-        0.1, colorAsRgb("--color-accent").replace("rgb(", "rgba(").replace(")", ", 0.5)"),
-        0.3, colorAsRgb("--color-accent"),
-        0.6, colorAsRgb("--color-accent-2"),
-        1, "rgb(255, 244, 222)",
+        0.1, colorAsRgb(color).replace("rgb(", "rgba(").replace(")", ", 0.5)"),
+        0.3, colorAsRgb(color),
+        0.6, colorAsRgb(color2),
+        1, top,
       ],
     });
     const heatmapSources = {
-      gps: ["gps-track", 1],
-      ap: ["wifi-aps", 1],
+      gps: ["gps-track", 1, "--color-heat-gps", "--color-heat-gps-2", "rgb(226, 242, 255)"],
+      ap: ["wifi-aps", 1, "--color-accent", "--color-accent-2", "rgb(255, 244, 222)"],
       // Stronger signals (closer to the access point) weigh more.
-      signal: ["wifi-aps", ["interpolate", ["linear"], ["coalesce", ["get", "rssi"], -100], -95, 0, -40, 1]],
+      signal: [
+        "wifi-aps",
+        ["interpolate", ["linear"], ["coalesce", ["get", "rssi"], -100], -95, 0, -40, 1],
+        "--color-accent", "--color-accent-2", "rgb(255, 244, 222)",
+      ],
     };
-    for (const [key, [source, weight]] of Object.entries(heatmapSources)) {
+    for (const [key, [source, weight, ...colors]] of Object.entries(heatmapSources)) {
       map.addLayer({
         id: heatmapLayers[key],
         type: "heatmap",
         source,
         filter: ["==", ["geometry-type"], "Point"],
         layout: { visibility: heatmapModes.has(key) ? "visible" : "none" },
-        paint: heatmapPaint(weight),
+        paint: heatmapPaint(weight, ...colors),
       });
     }
     map.addLayer({
