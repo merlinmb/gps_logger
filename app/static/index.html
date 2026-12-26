@@ -7,9 +7,9 @@
     <meta name="color-scheme" content="light">
     <title>GPS Logger: map</title>
     <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css">
-    <link rel="stylesheet" href="/static/main.css?v=20261207b">
+    <link rel="stylesheet" href="/static/main.css?v=20261226a">
     <script defer src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
-    <script defer src="/static/app.js?v=20261207b"></script>
+    <script defer src="/static/app.js?v=20261226a"></script>
   </head>
   <body class="app-body">
     <div class="app-shell">
@@ -34,19 +34,16 @@
               <div class="layers">
                 <button class="button" id="layers-button" type="button" aria-expanded="false" aria-controls="layers-menu">Layers</button>
                 <div class="layers__menu" id="layers-menu" hidden>
-                  <button class="menu-toggle" id="ap-toggle" type="button" aria-pressed="true" data-state="On">Access points</button>
+                  <fieldset class="layer-list">
+                    <legend>Show on map</legend>
+                    <label class="check"><input type="checkbox" id="ap-toggle" checked> Access points</label>
+                    <label class="check"><input type="checkbox" data-heatmap="gps"> GPS density heatmap</label>
+                    <label class="check"><input type="checkbox" data-heatmap="ap"> Access point density heatmap</label>
+                    <label class="check"><input type="checkbox" data-heatmap="signal"> Access point signal heatmap</label>
+                  </fieldset>
                   <label class="field" id="device-picker" hidden>
                     <span>Device</span>
                     <select id="device-select"></select>
-                  </label>
-                  <label class="field">
-                    <span>Heatmap</span>
-                    <select id="heatmap-select">
-                      <option value="off">No heatmap</option>
-                      <option value="gps">GPS density</option>
-                      <option value="ap">Access point density</option>
-                      <option value="signal">Access point signal strength</option>
-                    </select>
                   </label>
                 </div>
               </div>

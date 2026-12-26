@@ -11,7 +11,7 @@ const layersMenu = document.querySelector("#layers-menu");
 const apToggle = document.querySelector("#ap-toggle");
 const devicePicker = document.querySelector("#device-picker");
 const deviceSelect = document.querySelector("#device-select");
-const heatmapSelect = document.querySelector("#heatmap-select");
+const heatmapToggles = [...document.querySelectorAll("[data-heatmap]")];
 const heatmapLegend = document.querySelector("#heatmap-legend");
 const legendLow = document.querySelector("#legend-low");
 const legendHigh = document.querySelector("#legend-high");
@@ -54,7 +54,7 @@ if (!Object.hasOwn(rangeDurations, selectedRange)) selectedRange = "24h";
 let selectedDevice = new URLSearchParams(location.search).get("device");
 let deviceIds = [];
 let showAccessPoints = true;
-let heatmapMode = "off";
+const heatmapModes = new Set();
 const heatmapLayers = { gps: "heat-gps", ap: "heat-ap", signal: "heat-signal" };
 const heatmapScales = { gps: ["Few", "Many"], ap: ["Few", "Many"], signal: ["Weak", "Strong"] };
 // Newbury, UK: shown until the first fixes arrive.
@@ -229,24 +229,23 @@ function setLayersOpen(open) {
 
 function setAccessPointVisibility(visible) {
   showAccessPoints = visible;
-  apToggle.setAttribute("aria-pressed", String(visible));
-  apToggle.dataset.state = visible ? "On" : "Off";
+  apToggle.checked = visible;
   if (!mapReady) return;
   for (const layer of ["wifi-aps", "wifi-ap-labels"]) {
     map.setLayoutProperty(layer, "visibility", visible ? "visible" : "none");
   }
 }
 
-function setHeatmap(mode) {
-  heatmapMode = Object.hasOwn(heatmapLayers, mode) ? mode : "off";
-  heatmapLegend.hidden = heatmapMode === "off";
-  if (heatmapMode !== "off") {
-    [legendLow.textContent, legendHigh.textContent] = heatmapScales[heatmapMode];
-  }
+function setHeatmap(mode, visible) {
+  if (!Object.hasOwn(heatmapLayers, mode)) return;
+  if (visible) heatmapModes.add(mode);
+  else heatmapModes.delete(mode);
+  heatmapLegend.hidden = heatmapModes.size === 0;
+  // All heatmaps share one colour ramp, so the scale is named only when one is shown.
+  [legendLow.textContent, legendHigh.textContent] =
+    heatmapModes.size === 1 ? heatmapScales[[...heatmapModes][0]] : ["Low", "High"];
   if (!mapReady) return;
-  for (const [key, layer] of Object.entries(heatmapLayers)) {
-    map.setLayoutProperty(layer, "visibility", key === heatmapMode ? "visible" : "none");
-  }
+  map.setLayoutProperty(heatmapLayers[mode], "visibility", visible ? "visible" : "none");
 }
 
 function setTab(name) {
@@ -888,7 +887,7 @@ function initializeMap() {
         type: "heatmap",
         source,
         filter: ["==", ["geometry-type"], "Point"],
-        layout: { visibility: key === heatmapMode ? "visible" : "none" },
+        layout: { visibility: heatmapModes.has(key) ? "visible" : "none" },
         paint: heatmapPaint(weight),
       });
     }
@@ -1024,9 +1023,11 @@ document.addEventListener("keydown", (event) => {
     layersButton.focus();
   }
 });
-apToggle.addEventListener("click", () => setAccessPointVisibility(!showAccessPoints));
+apToggle.addEventListener("change", () => setAccessPointVisibility(apToggle.checked));
 deviceSelect.addEventListener("change", () => setSelectedDevice(deviceSelect.value));
-heatmapSelect.addEventListener("change", () => setHeatmap(heatmapSelect.value));
+for (const toggle of heatmapToggles) {
+  toggle.addEventListener("change", () => setHeatmap(toggle.dataset.heatmap, toggle.checked));
+}
 for (const [index, tab] of tabs.entries()) {
   tab.addEventListener("click", () => setTab(tab.dataset.tab));
   tab.addEventListener("keydown", (event) => {
@@ -1073,5 +1074,6 @@ document.addEventListener("visibilitychange", () => {
 });
 
 setTab("now");
-setHeatmap(heatmapSelect.value);
+setAccessPointVisibility(apToggle.checked);
+for (const toggle of heatmapToggles) setHeatmap(toggle.dataset.heatmap, toggle.checked);
 loadDevices().then(initializeMap);

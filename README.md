@@ -131,11 +131,12 @@ to the firmware.
   route line per device. Point coordinates are `[longitude, latitude]`.
 - `GET /api/wifi?from=<ISO-time>&to=<ISO-time>` returns one GeoJSON point per
   access point (BSSID) seen in the interval, placed at its strongest-signal
-  sighting. The map shows these as a layer that the Access points button
+  sighting. The map shows these as a layer that the Access points checkbox
   toggles, with network names from zoom level 15.
 - The map colours each device's track separately, opens on Newbury until
   fixes arrive, and offers GPS density, AP density and AP signal strength
-  heatmaps.
+  heatmaps. Each layer in the Layers menu is a checkbox, so several can be
+  shown at once.
 - The read endpoints require a signed, HTTP-only, secure, same-site session
   cookie created by a valid username and password login.
 - Failed login attempts are rate-limited per client address. GPS reads are
