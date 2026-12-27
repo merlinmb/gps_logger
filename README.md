@@ -115,6 +115,19 @@ marks Wi-Fi 6. Invalid UTF-8 in a payload is replaced instead of rejected,
 because SSIDs are arbitrary bytes. A request is acknowledged only after the whole valid batch has
 been written to InfluxDB. Repeated uploads are deduplicated durably.
 
+Find My sightings of a tag, sent by the
+[esp32_haystack](https://github.com/merlinmb/esp32-haystack) endpoint, are
+`location` records with `"source":"findmy"` and `acc_m`, the accuracy in metres:
+
+```json
+{"_type":"location","tid":"7","tst":1764777600,"lat":47.6205,"lon":-122.3493,"source":"findmy","acc_m":35}
+```
+
+Give each tag its own device ID and token in `GPS_EXTRA_DEVICES`, also when the
+same unit uploads GPS fixes, for example `m5-plus2-01-findmy`. The map draws
+sightings as a dashed line, which the Find My sightings checkbox toggles, and
+leaves them out of trips, distance and the GPS density heatmap.
+
 The firmware currently accepts HTTPS without validating the certificate.
 Keep the device on a trusted network until certificate verification is added
 to the firmware.

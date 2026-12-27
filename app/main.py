@@ -41,6 +41,8 @@ MAX_TRACK_DAYS = 366
 MAX_TRACK_RECORDS = 10_000
 MAX_WIFI_ACCESS_POINTS = 20_000
 DEVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# Sightings of a Find My tag by passing Apple devices, not fixes from a GPS receiver.
+FIND_MY_SOURCE = "findmy"
 BSSID_PATTERN = re.compile(r"^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$")
 LOGIN_WINDOW_SECONDS = 900
 MAX_LOGIN_FAILURES = 10
@@ -288,6 +290,15 @@ def _normalize_location(record: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("vac cannot be negative")
     normalized["vac"] = speed
     normalized["sat"] = _whole_number(record.get("sat"), "sat", 0, 128, default=0)
+    source = record.get("source")
+    if source is not None:
+        if source != FIND_MY_SOURCE:
+            raise ValueError(f"source must be {FIND_MY_SOURCE} when present")
+        accuracy = _number(record.get("acc_m"), "acc_m")
+        if accuracy < 0:
+            raise ValueError("acc_m cannot be negative")
+        normalized["source"] = source
+        normalized["acc_m"] = accuracy
     return normalized
 
 
@@ -500,6 +511,19 @@ def _point_timestamp(
 def _influx_point(device_id: str, record: dict[str, Any], point_ns: int) -> Point:
     if record["_type"] == "wifi":
         return _wifi_point(device_id, record, point_ns)
+    if record.get("source") == FIND_MY_SOURCE:
+        # A sighting has no altitude, speed, HDOP or satellites, so none are stored.
+        return (
+            Point("gps")
+            .tag("device", device_id)
+            .tag("tid", record["tid"])
+            .field("lat", record["lat"])
+            .field("lon", record["lon"])
+            .field("accuracy_m", record["acc_m"])
+            .field("source", record["source"])
+            .field("device_tst_s", record["tst"])
+            .time(point_ns, WritePrecision.NS)
+        )
     point = (
         Point("gps")
         .tag("device", device_id)
@@ -561,7 +585,8 @@ def _flux_base(settings: Settings, device_ids: list[str]) -> str:
         f'{_device_filter(device_ids)})\n'
         '|> filter(fn: (r) => r._field == "lat" or r._field == "lon" or '
         'r._field == "alt_m" or r._field == "hdop" or r._field == "speed_kmh" or '
-        'r._field == "satellites" or r._field == "device_tst_s" or r._field == "device_ts")\n'
+        'r._field == "satellites" or r._field == "device_tst_s" or r._field == "device_ts" or '
+        'r._field == "accuracy_m" or r._field == "source")\n'
         '|> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")'
     )
 
@@ -588,6 +613,8 @@ def _fix_from_record(record: Any) -> dict[str, Any]:
         "satellites": values.get("satellites"),
         "device_tst_s": values.get("device_tst_s"),
         "device_ts": values.get("device_ts"),
+        "accuracy_m": values.get("accuracy_m"),
+        "source": values.get("source"),
     }
 
 
@@ -1102,7 +1129,8 @@ def create_app(
             f'{_device_filter(device_ids)})\n'
             '|> filter(fn: (r) => r._field == "lat" or r._field == "lon" or '
             'r._field == "alt_m" or r._field == "hdop" or r._field == "speed_kmh" or '
-            'r._field == "satellites" or r._field == "device_tst_s" or r._field == "device_ts")\n'
+            'r._field == "satellites" or r._field == "device_tst_s" or r._field == "device_ts" or '
+            'r._field == "accuracy_m" or r._field == "source")\n'
             '|> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")\n'
             '|> group()\n'
             '|> sort(columns: ["_time"], desc: false)\n'
@@ -1128,7 +1156,11 @@ def create_app(
                     {
                         "type": "Feature",
                         "geometry": {"type": "LineString", "coordinates": coordinates},
-                        "properties": {"kind": "route", "device": device_id},
+                        "properties": {
+                            "kind": "route",
+                            "device": device_id,
+                            "source": device_fixes[-1]["source"],
+                        },
                     }
                 )
             for index, fix in enumerate(device_fixes):

@@ -12,6 +12,7 @@ const rangeButtons = [...document.querySelectorAll("[data-range]")];
 const layersButton = document.querySelector("#layers-button");
 const layersMenu = document.querySelector("#layers-menu");
 const apToggle = document.querySelector("#ap-toggle");
+const tagToggle = document.querySelector("#tag-toggle");
 const devicePicker = document.querySelector("#device-picker");
 const deviceSelect = document.querySelector("#device-select");
 const heatmapToggles = [...document.querySelectorAll("[data-heatmap]")];
@@ -55,6 +56,7 @@ if (!Object.hasOwn(rangeDurations, selectedRange)) selectedRange = "24h";
 let selectedDevice = new URLSearchParams(location.search).get("device");
 let deviceIds = [];
 let showAccessPoints = true;
+let showTags = true;
 const heatmapModes = new Set();
 const heatmapLayers = { gps: "heat-gps", ap: "heat-ap", signal: "heat-signal" };
 const heatmapScales = { gps: ["Few", "Many"], ap: ["Few", "Many"], signal: ["Weak", "Strong"] };
@@ -239,6 +241,21 @@ function setAccessPointVisibility(visible) {
   }
 }
 
+// Find My sightings come from passing Apple devices, not from the tracker's GPS receiver.
+function isSighting(properties) {
+  return properties.source === "findmy";
+}
+
+function setTagVisibility(visible) {
+  showTags = visible;
+  tagToggle.checked = visible;
+  if (!mapReady) return;
+  for (const layer of ["tag-route", "tag-sightings"]) {
+    map.setLayoutProperty(layer, "visibility", visible ? "visible" : "none");
+  }
+  updatePlaybackLayers(playheadTime(playhead));
+}
+
 function setHeatmap(mode, visible) {
   if (!Object.hasOwn(heatmapLayers, mode)) return;
   if (visible) heatmapModes.add(mode);
@@ -312,21 +329,32 @@ function setLatestFixes(entries) {
       deviceFixes.append(card);
       continue;
     }
+    const sighting = isSighting(fix);
     const quality = signalQuality(fix.hdop);
     const badge = document.createElement("span");
-    badge.className = `badge badge--${quality.tone}`;
-    badge.textContent = quality.tone === "unknown" ? "Unknown fix" : `${quality.label} fix`;
-    badge.title = `HDOP ${formatNumber(fix.hdop, 2)}`;
+    if (sighting) {
+      badge.className = "badge badge--unknown";
+      badge.textContent = "Find My";
+      badge.title = "Seen by a passing Apple device";
+    } else {
+      badge.className = `badge badge--${quality.tone}`;
+      badge.textContent = quality.tone === "unknown" ? "Unknown fix" : `${quality.label} fix`;
+      badge.title = `HDOP ${formatNumber(fix.hdop, 2)}`;
+    }
     head.append(badge);
-    status.textContent = `Last fix ${formatRelative(fix.time)}`;
+    status.textContent = `${sighting ? "Last seen" : "Last fix"} ${formatRelative(fix.time)}`;
     const list = document.createElement("dl");
     list.className = "fix-data";
     const rows = [
       ["fix-data__wide", "Position", `${Number(fix.lat).toFixed(6)}, ${Number(fix.lon).toFixed(6)}`],
-      ["", "Altitude", `${formatNumber(fix.alt_m)} m`],
-      ["", "Speed", `${formatNumber(fix.speed_kmh)} km/h`],
-      ["", "HDOP", formatNumber(fix.hdop, 2)],
-      ["", "Satellites", String(fix.satellites)],
+      ...(sighting
+        ? [["fix-data__wide", "Accuracy", `Within about ${formatNumber(fix.accuracy_m, 0)} m`]]
+        : [
+          ["", "Altitude", `${formatNumber(fix.alt_m)} m`],
+          ["", "Speed", `${formatNumber(fix.speed_kmh)} km/h`],
+          ["", "HDOP", formatNumber(fix.hdop, 2)],
+          ["", "Satellites", String(fix.satellites)],
+        ]),
       ["fix-data__wide", "Recorded", formatTimestamp(fix.time)],
     ];
     for (const [className, label, value] of rows) {
@@ -355,6 +383,8 @@ function buildTrips(points) {
   // Fixes arrive oldest first, so each device's list is already in time order.
   const byDevice = new Map();
   for (const feature of points) {
+    // Sightings are too sparse and imprecise to give a trip, distance or speed.
+    if (isSighting(feature.properties)) continue;
     const device = feature.properties.device;
     if (!byDevice.has(device)) byDevice.set(device, []);
     byDevice.get(device).push(feature);
@@ -398,7 +428,9 @@ function setTrips(points) {
   tripList.replaceChildren();
   tripsState.textContent = trips.length
     ? "A trip ends after the logger is silent for more than 10 minutes."
-    : "No trips in this period.";
+    : points.some((feature) => isSighting(feature.properties))
+      ? "No trips in this period. Find My sightings are listed under Fixes."
+      : "No trips in this period.";
   let dayKey = null;
   let dayList = null;
   for (const trip of trips) {
@@ -618,6 +650,7 @@ function preparePlayback(points) {
     playbackFixes.get(device).push({
       time: new Date(feature.properties.time).getTime(),
       coordinates: feature.geometry.coordinates,
+      sighting: isSighting(feature.properties),
     });
   }
   playbackTimes = [...playbackFixes.values()].flat().map((fix) => fix.time).sort((a, b) => a - b);
@@ -662,13 +695,16 @@ function updatePlaybackLayers(time) {
   const trails = [];
   const heads = [];
   for (const [device, fixes] of playbackFixes) {
+    // A tag's trail joins every sighting, as they are often hours apart.
+    const { sighting } = fixes[0];
+    if (sighting && !showTags) continue;
     const index = lastIndexAtOrBefore(fixes, time);
     if (index < 0) continue;
     const fix = fixes[index];
     const next = fixes[index + 1];
     let head = fix.coordinates;
-    // Glide between fixes of one trip; jump between trips.
-    if (next && next.time - fix.time <= tripGapMs && next.time > fix.time) {
+    // Glide between fixes of one trip; jump between trips and between sightings.
+    if (!sighting && next && next.time - fix.time <= tripGapMs && next.time > fix.time) {
       const fraction = (time - fix.time) / (next.time - fix.time);
       head = fix.coordinates.map((value, axis) => value + (next.coordinates[axis] - value) * fraction);
     }
@@ -676,7 +712,7 @@ function updatePlaybackLayers(time) {
     // One line per trip, so the trail does not cut straight across gaps.
     const segments = [[]];
     for (let i = 0; i <= index; i += 1) {
-      if (i > 0 && fixes[i].time - fixes[i - 1].time > tripGapMs) segments.push([]);
+      if (!sighting && i > 0 && fixes[i].time - fixes[i - 1].time > tripGapMs) segments.push([]);
       segments[segments.length - 1].push(fixes[i].coordinates);
     }
     if (head !== fix.coordinates) segments[segments.length - 1].push(head);
@@ -757,6 +793,11 @@ function popupContent(properties) {
   const device = document.createElement("span");
   device.textContent = properties.device || "";
   content.append(time, position, device);
+  if (isSighting(properties)) {
+    const accuracy = document.createElement("span");
+    accuracy.textContent = `Find My, within about ${formatNumber(properties.accuracy_m, 0)} m`;
+    content.append(accuracy);
+  }
   return content;
 }
 
@@ -929,21 +970,37 @@ function initializeMap() {
         "--color-accent", "--color-accent-2", "rgb(255, 244, 222)",
       ],
     };
+    const fromTag = ["==", ["get", "source"], "findmy"];
+    const pointFilter = ["==", ["geometry-type"], "Point"];
+    const lineFilter = ["==", ["geometry-type"], "LineString"];
     for (const [key, [source, weight, ...colors]] of Object.entries(heatmapSources)) {
       map.addLayer({
         id: heatmapLayers[key],
         type: "heatmap",
         source,
-        filter: ["==", ["geometry-type"], "Point"],
+        filter: ["all", pointFilter, ["!", fromTag]],
         layout: { visibility: heatmapModes.has(key) ? "visible" : "none" },
         paint: heatmapPaint(weight, ...colors),
       });
     }
     map.addLayer({
+      id: "tag-route",
+      type: "line",
+      source: "gps-track",
+      filter: ["all", lineFilter, fromTag],
+      layout: { visibility: showTags ? "visible" : "none" },
+      paint: {
+        "line-color": deviceColorExpression(),
+        "line-width": 2,
+        "line-opacity": 0.7,
+        "line-dasharray": [2, 2],
+      },
+    });
+    map.addLayer({
       id: "gps-route",
       type: "line",
       source: "gps-track",
-      filter: ["==", ["geometry-type"], "LineString"],
+      filter: ["all", lineFilter, ["!", fromTag]],
       paint: {
         "line-color": deviceColorExpression(),
         "line-width": 4,
@@ -986,10 +1043,24 @@ function initializeMap() {
       },
     });
     map.addLayer({
+      id: "tag-sightings",
+      type: "circle",
+      source: "gps-track",
+      filter: ["all", pointFilter, fromTag],
+      layout: { visibility: showTags ? "visible" : "none" },
+      paint: {
+        "circle-radius": ["case", ["boolean", ["get", "latest"], false], 8, 5],
+        "circle-color": deviceColorExpression(),
+        "circle-opacity": 0.35,
+        "circle-stroke-color": deviceColorExpression(),
+        "circle-stroke-width": 2,
+      },
+    });
+    map.addLayer({
       id: "gps-fixes",
       type: "circle",
       source: "gps-track",
-      filter: ["==", ["geometry-type"], "Point"],
+      filter: ["all", pointFilter, ["!", fromTag]],
       paint: {
         "circle-radius": ["case", ["boolean", ["get", "latest"], false], 7, 4],
         "circle-color": deviceColorExpression(),
@@ -1028,7 +1099,7 @@ function initializeMap() {
     mapReady = true;
     loadGpsData(false);
   });
-  map.on("click", "gps-fixes", (event) => {
+  map.on("click", ["gps-fixes", "tag-sightings"], (event) => {
     const feature = event.features && event.features[0];
     if (!feature) return;
     new maplibregl.Popup({ closeButton: true, maxWidth: "280px" })
@@ -1044,7 +1115,7 @@ function initializeMap() {
       .setDOMContent(accessPointPopupContent(feature.properties))
       .addTo(map);
   });
-  for (const layer of ["gps-fixes", "wifi-aps"]) {
+  for (const layer of ["gps-fixes", "tag-sightings", "wifi-aps"]) {
     map.on("mouseenter", layer, () => { map.getCanvas().style.cursor = "pointer"; });
     map.on("mouseleave", layer, () => { map.getCanvas().style.cursor = ""; });
   }
@@ -1072,6 +1143,7 @@ document.addEventListener("keydown", (event) => {
   }
 });
 apToggle.addEventListener("change", () => setAccessPointVisibility(apToggle.checked));
+tagToggle.addEventListener("change", () => setTagVisibility(tagToggle.checked));
 deviceSelect.addEventListener("change", () => setSelectedDevice(deviceSelect.value));
 for (const toggle of heatmapToggles) {
   toggle.addEventListener("change", () => setHeatmap(toggle.dataset.heatmap, toggle.checked));
@@ -1123,5 +1195,6 @@ document.addEventListener("visibilitychange", () => {
 
 setTab("now");
 setAccessPointVisibility(apToggle.checked);
+setTagVisibility(tagToggle.checked);
 for (const toggle of heatmapToggles) setHeatmap(toggle.dataset.heatmap, toggle.checked);
 loadDevices().then(initializeMap);

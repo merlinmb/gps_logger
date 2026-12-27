@@ -461,6 +461,40 @@ def test_extra_devices_setting_is_validated() -> None:
             _parse_extra_devices(value)
 
 
+def test_find_my_sightings_store_accuracy_instead_of_gps_quality(tmp_path: Path) -> None:
+    client, influx = make_client(tmp_path / "gps.sqlite3")
+    sighting = {
+        "_type": "location", "tid": "7", "tst": 1_764_777_600,
+        "lat": 51.4, "lon": -1.3, "source": "findmy", "acc_m": 35,
+    }
+    with client:
+        response = client.post("/ingest/gps", content=jsonl(sighting), headers=ingest_headers(TEST_M5_TOKEN))
+        assert response.json() == {"accepted": 1, "duplicates": 0}
+        assert set(influx.writes[0]._fields) == {"lat", "lon", "accuracy_m", "source", "device_tst_s"}
+        assert influx.writes[0]._fields["accuracy_m"] == 35.0
+
+        for bad in ({"source": "other"}, {"acc_m": None}, {"acc_m": -1}):
+            rejected = client.post(
+                "/ingest/gps", content=jsonl({**sighting, **bad}), headers=ingest_headers(TEST_M5_TOKEN)
+            )
+            assert rejected.status_code == 400
+
+        influx.records = [
+            FakeRecord(
+                {"device": "m5-plus2-01", "lat": 51.4, "lon": -1.3, "accuracy_m": 35.0, "source": "findmy"},
+                datetime(2025, 12, 3, 0, minute, tzinfo=timezone.utc),
+            )
+            for minute in (0, 1)
+        ]
+        sign_in(client)
+        features = client.get("/api/track").json()["features"]
+        assert 'r._field == "accuracy_m"' in influx.queries[-1]
+        assert 'r._field == "source"' in influx.queries[-1]
+        assert [f["properties"]["source"] for f in features] == ["findmy"] * 3
+        assert features[-1]["properties"]["accuracy_m"] == 35.0
+        assert features[-1]["properties"]["hdop"] is None
+
+
 def test_read_api_without_device_covers_every_device(tmp_path: Path) -> None:
     client, influx = make_client(tmp_path / "gps.sqlite3")
     influx.records.append(
