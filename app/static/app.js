@@ -12,6 +12,7 @@ const rangeButtons = [...document.querySelectorAll("[data-range]")];
 const layersButton = document.querySelector("#layers-button");
 const layersMenu = document.querySelector("#layers-menu");
 const apToggle = document.querySelector("#ap-toggle");
+const gpsToggle = document.querySelector("#gps-toggle");
 const tagToggle = document.querySelector("#tag-toggle");
 const devicePicker = document.querySelector("#device-picker");
 const deviceSelect = document.querySelector("#device-select");
@@ -56,6 +57,7 @@ if (!Object.hasOwn(rangeDurations, selectedRange)) selectedRange = "24h";
 let selectedDevice = new URLSearchParams(location.search).get("device");
 let deviceIds = [];
 let showAccessPoints = true;
+let showGps = true;
 let showTags = true;
 const heatmapModes = new Set();
 const heatmapLayers = { gps: "heat-gps", ap: "heat-ap", signal: "heat-signal" };
@@ -244,6 +246,16 @@ function setAccessPointVisibility(visible) {
 // Find My sightings come from passing Apple devices, not from the tracker's GPS receiver.
 function isSighting(properties) {
   return properties.source === "findmy";
+}
+
+function setGpsVisibility(visible) {
+  showGps = visible;
+  gpsToggle.checked = visible;
+  if (!mapReady) return;
+  for (const layer of ["gps-route", "gps-fixes"]) {
+    map.setLayoutProperty(layer, "visibility", visible ? "visible" : "none");
+  }
+  updatePlaybackLayers(playheadTime(playhead));
 }
 
 function setTagVisibility(visible) {
@@ -697,7 +709,7 @@ function updatePlaybackLayers(time) {
   for (const [device, fixes] of playbackFixes) {
     // A tag's trail joins every sighting, as they are often hours apart.
     const { sighting } = fixes[0];
-    if (sighting && !showTags) continue;
+    if (!(sighting ? showTags : showGps)) continue;
     const index = lastIndexAtOrBefore(fixes, time);
     if (index < 0) continue;
     const fix = fixes[index];
@@ -1001,6 +1013,7 @@ function initializeMap() {
       type: "line",
       source: "gps-track",
       filter: ["all", lineFilter, ["!", fromTag]],
+      layout: { visibility: showGps ? "visible" : "none" },
       paint: {
         "line-color": deviceColorExpression(),
         "line-width": 4,
@@ -1061,6 +1074,7 @@ function initializeMap() {
       type: "circle",
       source: "gps-track",
       filter: ["all", pointFilter, ["!", fromTag]],
+      layout: { visibility: showGps ? "visible" : "none" },
       paint: {
         "circle-radius": ["case", ["boolean", ["get", "latest"], false], 7, 4],
         "circle-color": deviceColorExpression(),
@@ -1143,6 +1157,7 @@ document.addEventListener("keydown", (event) => {
   }
 });
 apToggle.addEventListener("change", () => setAccessPointVisibility(apToggle.checked));
+gpsToggle.addEventListener("change", () => setGpsVisibility(gpsToggle.checked));
 tagToggle.addEventListener("change", () => setTagVisibility(tagToggle.checked));
 deviceSelect.addEventListener("change", () => setSelectedDevice(deviceSelect.value));
 for (const toggle of heatmapToggles) {
@@ -1195,6 +1210,7 @@ document.addEventListener("visibilitychange", () => {
 
 setTab("now");
 setAccessPointVisibility(apToggle.checked);
+setGpsVisibility(gpsToggle.checked);
 setTagVisibility(tagToggle.checked);
 for (const toggle of heatmapToggles) setHeatmap(toggle.dataset.heatmap, toggle.checked);
 loadDevices().then(initializeMap);
