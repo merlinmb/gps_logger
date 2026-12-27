@@ -60,9 +60,9 @@ let showAccessPoints = true;
 let showGps = true;
 let showTags = true;
 const heatmapModes = new Set();
-const heatmapLayers = { gps: "heat-gps", ap: "heat-ap", signal: "heat-signal" };
-const heatmapScales = { gps: ["Few", "Many"], ap: ["Few", "Many"], signal: ["Weak", "Strong"] };
-const heatmapNames = { gps: "GPS", ap: "AP density", signal: "AP signal" };
+const heatmapLayers = { gps: "heat-gps", ap: "heat-ap", signal: "heat-signal", tag: "heat-tag" };
+const heatmapScales = { gps: ["Few", "Many"], ap: ["Few", "Many"], signal: ["Weak", "Strong"], tag: ["Few", "Many"] };
+const heatmapNames = { gps: "GPS", ap: "AP density", signal: "AP signal", tag: "Find My" };
 // Newbury, UK: shown until the first fixes arrive.
 const defaultCenter = [-1.3233, 51.4014];
 const relativeFormat = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
@@ -975,6 +975,7 @@ function initializeMap() {
     const heatmapSources = {
       gps: ["gps-track", 1, "--color-heat-gps", "--color-heat-gps-2", "rgb(226, 242, 255)"],
       ap: ["wifi-aps", 1, "--color-accent", "--color-accent-2", "rgb(255, 244, 222)"],
+      tag: ["gps-track", 1, "--color-heat-tag", "--color-heat-tag-2", "rgb(255, 232, 252)"],
       // Stronger signals (closer to the access point) weigh more.
       signal: [
         "wifi-aps",
@@ -990,7 +991,7 @@ function initializeMap() {
         id: heatmapLayers[key],
         type: "heatmap",
         source,
-        filter: ["all", pointFilter, ["!", fromTag]],
+        filter: ["all", pointFilter, key === "tag" ? fromTag : ["!", fromTag]],
         layout: { visibility: heatmapModes.has(key) ? "visible" : "none" },
         paint: heatmapPaint(weight, ...colors),
       });

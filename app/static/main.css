@@ -367,6 +367,10 @@ body.app-body {
   background: linear-gradient(90deg, transparent, var(--color-heat-gps), var(--color-heat-gps-2));
 }
 
+.legend__ramp[data-mode="tag"] {
+  background: linear-gradient(90deg, transparent, var(--color-heat-tag), var(--color-heat-tag-2));
+}
+
 .legend__name {
   color: var(--color-muted);
 }

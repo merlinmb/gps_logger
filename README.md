@@ -126,7 +126,8 @@ Find My sightings of a tag, sent by the
 Give each tag its own device ID and token in `GPS_EXTRA_DEVICES`, also when the
 same unit uploads GPS fixes, for example `m5-plus2-01-findmy`. The map draws
 sightings as a dashed line, which the Find My sightings checkbox toggles, and
-leaves them out of trips, distance and the GPS density heatmap.
+leaves them out of trips, distance and the GPS density heatmap. They have their
+own heatmap.
 
 The firmware currently accepts HTTPS without validating the certificate.
 Keep the device on a trusted network until certificate verification is added

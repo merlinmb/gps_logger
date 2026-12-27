@@ -13,6 +13,7 @@
   --color-rule: oklch(87% 0.009 55); --color-rule-2: oklch(81% 0.011 55);
   --color-accent: oklch(74% 0.125 30); --color-accent-ink: oklch(21% 0.012 38); --color-accent-2: oklch(54% 0.165 29); --color-focus: oklch(54% 0.17 30);
   --color-heat-gps: oklch(70% 0.12 245); --color-heat-gps-2: oklch(52% 0.17 258);
+  --color-heat-tag: oklch(70% 0.14 325); --color-heat-tag-2: oklch(52% 0.19 320);
   --color-cotton: oklch(98.8% 0.0045 80); --color-desk: oklch(94.3% 0.008 64); --color-print: oklch(23% 0.012 38);
   --color-board: oklch(22% 0.011 40); --color-board-type: oklch(96.5% 0.006 70); --color-paid: oklch(55.5% 0.15 33);
   --tex-cotton: url("cotton.svg"); --tex-desk: url("felt.svg");
