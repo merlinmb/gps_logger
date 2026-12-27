@@ -7,7 +7,7 @@
     <meta name="color-scheme" content="light">
     <title>GPS Logger: map</title>
     <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css">
-    <link rel="stylesheet" href="/static/main.css?v=20261226b">
+    <link rel="stylesheet" href="/static/main.css?v=20261227">
     <script defer src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
     <script defer src="/static/app.js?v=20261226b"></script>
   </head>
@@ -15,6 +15,36 @@
     <div class="app-shell">
       <header class="topbar">
         <a class="wordmark" href="/" aria-label="GPS Logger home">GPS Logger</a>
+        <div class="segmented" role="group" aria-label="Track time range">
+          <button class="range-button" type="button" data-range="24h" aria-pressed="true">24 hours</button>
+          <button class="range-button" type="button" data-range="7d" aria-pressed="false">7 days</button>
+          <button class="range-button" type="button" data-range="30d" aria-pressed="false">30 days</button>
+        </div>
+        <div class="layers">
+          <button class="button" id="layers-button" type="button" aria-expanded="false" aria-controls="layers-menu">Layers</button>
+          <div class="layers__menu" id="layers-menu" hidden>
+            <fieldset class="layer-list">
+              <legend>Show on map</legend>
+              <label class="check"><input type="checkbox" id="ap-toggle" checked> Access points</label>
+              <label class="check"><input type="checkbox" data-heatmap="gps"> GPS density heatmap</label>
+              <label class="check"><input type="checkbox" data-heatmap="ap"> Access point density heatmap</label>
+              <label class="check"><input type="checkbox" data-heatmap="signal"> Access point signal heatmap</label>
+            </fieldset>
+            <label class="field" id="device-picker" hidden>
+              <span>Device</span>
+              <select id="device-select"></select>
+            </label>
+          </div>
+        </div>
+        <div class="topbar__track">
+          <dl class="stats" aria-label="Track totals">
+            <div><dt>Fixes</dt><dd id="stat-fixes">0</dd></div>
+            <div><dt>Distance</dt><dd id="stat-distance">0 km</dd></div>
+            <div><dt>Duration</dt><dd id="stat-duration">0 min</dd></div>
+            <div><dt>Access points</dt><dd id="stat-access-points">0</dd></div>
+          </dl>
+          <p class="track-summary" id="track-summary" role="status" aria-live="polite">Loading track</p>
+        </div>
         <div class="topbar__actions">
           <span class="refresh-note">Refreshes every 30 seconds</span>
           <button class="button" id="refresh-button" type="button">Refresh now</button>
@@ -24,39 +54,6 @@
 
       <main class="workspace">
         <section class="map-panel" aria-label="GPS map and track">
-          <div class="map-toolbar">
-            <div class="toolbar-row">
-              <div class="segmented" role="group" aria-label="Track time range">
-                <button class="range-button" type="button" data-range="24h" aria-pressed="true">24 hours</button>
-                <button class="range-button" type="button" data-range="7d" aria-pressed="false">7 days</button>
-                <button class="range-button" type="button" data-range="30d" aria-pressed="false">30 days</button>
-              </div>
-              <div class="layers">
-                <button class="button" id="layers-button" type="button" aria-expanded="false" aria-controls="layers-menu">Layers</button>
-                <div class="layers__menu" id="layers-menu" hidden>
-                  <fieldset class="layer-list">
-                    <legend>Show on map</legend>
-                    <label class="check"><input type="checkbox" id="ap-toggle" checked> Access points</label>
-                    <label class="check"><input type="checkbox" data-heatmap="gps"> GPS density heatmap</label>
-                    <label class="check"><input type="checkbox" data-heatmap="ap"> Access point density heatmap</label>
-                    <label class="check"><input type="checkbox" data-heatmap="signal"> Access point signal heatmap</label>
-                  </fieldset>
-                  <label class="field" id="device-picker" hidden>
-                    <span>Device</span>
-                    <select id="device-select"></select>
-                  </label>
-                </div>
-              </div>
-            </div>
-            <dl class="stats" aria-label="Track totals">
-              <div><dt>Fixes</dt><dd id="stat-fixes">0</dd></div>
-              <div><dt>Distance</dt><dd id="stat-distance">0 km</dd></div>
-              <div><dt>Duration</dt><dd id="stat-duration">0 min</dd></div>
-              <div><dt>Access points</dt><dd id="stat-access-points">0</dd></div>
-            </dl>
-            <p class="track-summary" id="track-summary" role="status" aria-live="polite">Loading track</p>
-          </div>
-
           <div class="map-wrap">
             <div id="map" role="application" aria-label="GPS location map"></div>
             <div class="map-message" id="map-message" role="status" hidden>
