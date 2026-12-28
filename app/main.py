@@ -39,6 +39,8 @@ MAX_REQUEST_BYTES = 1_048_576
 MAX_RECORDS_PER_BATCH = 5_000
 MAX_TRACK_DAYS = 366
 MAX_TRACK_RECORDS = 10_000
+# Matches tripGapMs in app.js: a longer silence breaks the route line.
+TRACK_GAP = timedelta(minutes=10)
 MAX_WIFI_ACCESS_POINTS = 20_000
 DEVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 # Sightings of a Find My tag by passing Apple devices, not fixes from a GPS receiver.
@@ -605,6 +607,7 @@ def _fix_from_record(record: Any) -> dict[str, Any]:
     return {
         "time": _record_time(record),
         "device": values.get("device"),
+        "tid": values.get("tid"),
         "lat": values.get("lat"),
         "lon": values.get("lon"),
         "alt_m": values.get("alt_m"),
@@ -632,6 +635,24 @@ def _access_point_from_record(record: Any) -> dict[str, Any]:
         "lat": values.get("lat"),
         "lon": values.get("lon"),
     }
+
+
+def _route_segments(fixes: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Split one device's fixes, oldest first, into the stretches a line may join."""
+    segments: list[list[dict[str, Any]]] = []
+    # Two loggers can share a device's token, so the tracker ID keeps them apart.
+    current: dict[str | None, list[dict[str, Any]]] = {}
+    for fix in fixes:
+        segment = current.get(fix["tid"])
+        # Sightings are often hours apart, so a tag's line joins all of them.
+        if segment is None or (
+            fix["source"] != FIND_MY_SOURCE
+            and datetime.fromisoformat(fix["time"]) - datetime.fromisoformat(segment[-1]["time"]) > TRACK_GAP
+        ):
+            segment = current[fix["tid"]] = []
+            segments.append(segment)
+        segment.append(fix)
+    return [segment for segment in segments if len(segment) > 1]
 
 
 async def _query_fixes(request: Request, flux: str) -> list[dict[str, Any]]:
@@ -1150,16 +1171,18 @@ def create_app(
 
         features: list[dict[str, Any]] = []
         for device_id, device_fixes in by_device.items():
-            coordinates = [[fix["lon"], fix["lat"]] for fix in device_fixes]
-            if len(coordinates) > 1:
+            for segment in _route_segments(device_fixes):
                 features.append(
                     {
                         "type": "Feature",
-                        "geometry": {"type": "LineString", "coordinates": coordinates},
+                        "geometry": {
+                            "type": "LineString",
+                            "coordinates": [[fix["lon"], fix["lat"]] for fix in segment],
+                        },
                         "properties": {
                             "kind": "route",
                             "device": device_id,
-                            "source": device_fixes[-1]["source"],
+                            "source": segment[-1]["source"],
                         },
                     }
                 )

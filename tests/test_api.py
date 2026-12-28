@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import re
 import secrets
@@ -493,6 +493,43 @@ def test_find_my_sightings_store_accuracy_instead_of_gps_quality(tmp_path: Path)
         assert [f["properties"]["source"] for f in features] == ["findmy"] * 3
         assert features[-1]["properties"]["accuracy_m"] == 35.0
         assert features[-1]["properties"]["hdop"] is None
+
+
+def test_route_lines_break_at_gaps_and_between_loggers(tmp_path: Path) -> None:
+    client, influx = make_client(tmp_path / "gps.sqlite3")
+    # Minute, tracker ID, latitude, source. Both loggers upload with the XIAO's token.
+    fixes = [
+        (0, "C6", 1.0, None),
+        (1, "M5", 50.0, None),
+        (2, "C6", 2.0, None),
+        (3, "M5", 51.0, None),
+        (12, "C6", 3.0, None),  # Exactly 10 minutes: still joined.
+        (23, "C6", 4.0, None),  # 11 minutes: a new line.
+        (24, "C6", 5.0, None),
+        (60, "C6", 6.0, None),  # Alone, so no line.
+        (61, "7", 70.0, "findmy"),
+        (300, "7", 71.0, "findmy"),
+    ]
+    influx.records = [
+        FakeRecord(
+            {"device": "xiao-c6-01", "tid": tid, "lat": lat, "lon": 0.0, "source": source},
+            datetime(2025, 12, 3, tzinfo=timezone.utc) + timedelta(minutes=minute),
+        )
+        for minute, tid, lat, source in fixes
+    ]
+    with client:
+        sign_in(client)
+        features = client.get("/api/track").json()["features"]
+    lines = [f for f in features if f["geometry"]["type"] == "LineString"]
+    assert [([lat for _lon, lat in f["geometry"]["coordinates"]], f["properties"]["source"]) for f in lines] == [
+        ([1.0, 2.0, 3.0], None),
+        ([50.0, 51.0], None),
+        ([4.0, 5.0], None),
+        ([70.0, 71.0], "findmy"),
+    ]
+    points = [f["properties"] for f in features if f["geometry"]["type"] == "Point"]
+    assert [point["lat"] for point in points] == [lat for _minute, _tid, lat, _source in fixes]
+    assert points[1]["tid"] == "M5"
 
 
 def test_read_api_without_device_covers_every_device(tmp_path: Path) -> None:

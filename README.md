@@ -141,8 +141,10 @@ to the firmware.
 - `GET /api/latest` returns the newest fix overall (`device`, `fix`) and the
   latest fix of each device (`devices`).
 - `GET /api/track?from=<ISO-time>&to=<ISO-time>` returns a GeoJSON
-  `FeatureCollection` for the requested interval, ordered by time, with one
-  route line per device. Point coordinates are `[longitude, latitude]`.
+  `FeatureCollection` for the requested interval, ordered by time, with
+  route lines per device and tracker ID (`tid`). A line breaks where a logger
+  is silent for more than 10 minutes, except for Find My sightings. Point
+  coordinates are `[longitude, latitude]`.
 - `GET /api/wifi?from=<ISO-time>&to=<ISO-time>` returns one GeoJSON point per
   access point (BSSID) seen in the interval, placed at its strongest-signal
   sighting. The map shows these as a layer that the Access points checkbox

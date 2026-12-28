@@ -391,18 +391,24 @@ function setLatestFixes(entries) {
   }
 }
 
+// Two loggers can share a device's token, so the tracker ID keeps their tracks apart.
+function loggerKey(properties) {
+  return JSON.stringify([properties.device, properties.tid]);
+}
+
 function buildTrips(points) {
-  // Fixes arrive oldest first, so each device's list is already in time order.
-  const byDevice = new Map();
+  // Fixes arrive oldest first, so each logger's list is already in time order.
+  const byLogger = new Map();
   for (const feature of points) {
     // Sightings are too sparse and imprecise to give a trip, distance or speed.
     if (isSighting(feature.properties)) continue;
-    const device = feature.properties.device;
-    if (!byDevice.has(device)) byDevice.set(device, []);
-    byDevice.get(device).push(feature);
+    const key = loggerKey(feature.properties);
+    if (!byLogger.has(key)) byLogger.set(key, []);
+    byLogger.get(key).push(feature);
   }
   const built = [];
-  for (const [device, fixes] of byDevice) {
+  for (const fixes of byLogger.values()) {
+    const { device } = fixes[0].properties;
     let current = [];
     for (const fix of fixes) {
       const last = current[current.length - 1];
@@ -657,9 +663,10 @@ function setTimeline(points, start, stop) {
 function preparePlayback(points) {
   playbackFixes = new Map();
   for (const feature of points) {
-    const device = feature.properties.device;
-    if (!playbackFixes.has(device)) playbackFixes.set(device, []);
-    playbackFixes.get(device).push({
+    const key = loggerKey(feature.properties);
+    if (!playbackFixes.has(key)) playbackFixes.set(key, []);
+    playbackFixes.get(key).push({
+      device: feature.properties.device,
       time: new Date(feature.properties.time).getTime(),
       coordinates: feature.geometry.coordinates,
       sighting: isSighting(feature.properties),
@@ -706,9 +713,9 @@ function updatePlaybackLayers(time) {
   if (!mapReady) return;
   const trails = [];
   const heads = [];
-  for (const [device, fixes] of playbackFixes) {
+  for (const fixes of playbackFixes.values()) {
     // A tag's trail joins every sighting, as they are often hours apart.
-    const { sighting } = fixes[0];
+    const { device, sighting } = fixes[0];
     if (!(sighting ? showTags : showGps)) continue;
     const index = lastIndexAtOrBefore(fixes, time);
     if (index < 0) continue;
